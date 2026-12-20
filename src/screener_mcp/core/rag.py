@@ -21,6 +21,7 @@ from typing import Optional
 
 import httpx
 
+from .cache_cleanup import maybe_cleanup_caches
 from .vector_store import get_vector_store
 
 logger = logging.getLogger(__name__)
@@ -295,6 +296,7 @@ async def process_document(
 
     force=True re-downloads the PDF (bypassing the disk cache) and rebuilds the index.
     """
+    maybe_cleanup_caches(pdf_dir=_PDF_CACHE_DIR, manifest_path=_MANIFEST_PATH)
     store = get_vector_store()
 
     info = get_index_info(collection_name) or {}
@@ -427,6 +429,7 @@ def excerpt(text: str, question: str, max_chars: int = 900) -> str:
 
 async def query_document(collection_name: str, question: str, top_k: int = 5) -> list[dict]:
     """Semantic search — returns top-k relevant chunks for a question."""
+    maybe_cleanup_caches(pdf_dir=_PDF_CACHE_DIR, manifest_path=_MANIFEST_PATH)
     store = get_vector_store()
     if not store.collection_exists(collection_name):
         return []
@@ -448,6 +451,7 @@ async def query_documents(
     extra_metadata (symbol, doc_type, label) was set when it was indexed,
     so the caller can attribute each excerpt to its source document.
     """
+    maybe_cleanup_caches(pdf_dir=_PDF_CACHE_DIR, manifest_path=_MANIFEST_PATH)
     store = get_vector_store()
     loop = asyncio.get_event_loop()
     q_embedding = await loop.run_in_executor(None, _embed_one, question)

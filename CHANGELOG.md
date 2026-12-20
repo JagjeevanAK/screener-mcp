@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- **Automatic document-cache cleanup:** the RAG tools now sweep
+  `~/.screener-mcp` at most once an hour and evict cached PDFs, ChromaDB
+  indexes (chunks), orphan collections and stale price-history files older than
+  `SCREENER_CACHE_TTL_DAYS` (default 7). The PDF cache is also capped at
+  `SCREENER_CACHE_MAX_MB` (default 300 MB, oldest first); throttle with
+  `SCREENER_CACHE_CLEANUP_INTERVAL_MIN` or disable with
+  `SCREENER_CACHE_CLEANUP=0`.
 - **More quarters:** `get_quarterly_results` and `get_shareholding_pattern`
   take a `quarters` parameter (default 8, max 20) and return every quarter
   Screener's page has (usually 12–13). `data.quarters_note` says when the page

@@ -377,6 +377,8 @@ ask_company_research("TCS", "What are the key risks?", year=2024)
 
 Results are cached — the same report isn't re-downloaded or re-processed. Indexes built by an older version of the pipeline are rebuilt automatically on next use (from the cached PDF). Each document's `freshness` reports `last_indexed_at`, the PDF's `content_sha256`, its `etag` / `last_modified`, and `source_changed` (a HEAD check against the live PDF; `null` when the server gives no validators). If a report was revised or refiled, pass `force_reindex=True` to rebuild the index. The manifest lives at `~/.screener-mcp/index_manifest.json`.
 
+The cache is self-cleaning: a sweep runs from the document tools at most once an hour and evicts PDFs, ChromaDB indexes (chunks) and stale price-history files older than `SCREENER_CACHE_TTL_DAYS` (default 7 days). Orphan indexes with no manifest record are dropped too, and the PDF cache is trimmed oldest-first to `SCREENER_CACHE_MAX_MB` (default 300 MB), so `~/.screener-mcp` stays bounded without manual cleanup. Evicted documents are simply re-indexed the next time they're requested.
+
 ---
 
 ## Stock screening
@@ -510,6 +512,10 @@ Env vars:
 | `PORT` / `MCP_PORT` | Port to listen on (HTTP transport only) | `8000` |
 | `MCP_HOST` | Bind address (HTTP transport only) | `127.0.0.1` (the Docker image sets `0.0.0.0`) |
 | `CHROMA_PERSIST_DIR` | Where the document-analysis vector store is cached | `~/.screener-mcp/chroma_db` |
+| `SCREENER_CACHE_TTL_DAYS` | Age after which cached PDFs, RAG indexes and price files are evicted (`0` disables age-based cleanup) | `7` |
+| `SCREENER_CACHE_MAX_MB` | Size cap for the cached-PDF directory; oldest files are evicted first (`0` disables the cap) | `300` |
+| `SCREENER_CACHE_CLEANUP_INTERVAL_MIN` | Minimum minutes between automatic cache sweeps | `60` |
+| `SCREENER_CACHE_CLEANUP` | Set to `0` to disable automatic cache cleanup | `1` |
 
 To get a public HTTPS URL, deploy this to any host that can run a long-lived Python process and terminate TLS for you (Render, Railway, Fly.io, a VM behind a reverse proxy, etc.), then point the client at `https://your-host/mcp`.
 
