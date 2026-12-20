@@ -122,7 +122,12 @@ async def sector_compare():
 
 async def peers():
     d = _ok(await server.get_peer_comparison("TCS"), "peers")
-    _check(len(d.get("rows", [])) >= 3, "peer table empty")
+    rows = d.get("rows", [])
+    named = [r for r in rows if r.get("Name")]
+    _check(len(named) >= 3, "peer table empty or names missing")
+    # Guard against the table parsing to placeholder rows with no values.
+    priced = [r for r in named if r.get("P/E") not in (None, "", "—")]
+    _check(len(priced) >= 3, "peer rows missing P/E values")
 
 
 async def nse_announcements():

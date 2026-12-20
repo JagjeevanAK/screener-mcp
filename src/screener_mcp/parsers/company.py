@@ -381,11 +381,13 @@ def parse_peers_inline(html: str) -> tuple[list[dict[str, str]], dict[str, str]]
     """
     Parse the peer table Screener renders inside the company page (Dec 2026+).
 
-    The header row sits in <tbody> as <th> cells: a select-all checkbox, the
-    industry name over the company column, optional industry-specific
-    "key insight" KPI columns (e.g. BFSI mix, attrition for IT services), then
-    the standard columns (CMP, P/E, Mar Cap...). Headers and cells carry
-    tooltip text and unit captions that must not leak into the values.
+    The header row sits in <tbody> as <th> cells: the industry name (or
+    "Company") over the company column, optionally a checkbox column in older
+    markup, optional industry-specific "key insight" KPI columns (e.g. BFSI
+    mix, attrition for IT services), then the standard columns (CMP, P/E,
+    Mar Cap...). Headers and cells carry tooltip text and unit captions that
+    must not leak into the values. The table can also end with a
+    "Median: N Co." summary row, which is not a company and is skipped.
 
     Returns (rows, insight_columns) where insight_columns maps each KPI
     column to its tooltip description. Rows use "Name" for the company.
@@ -400,9 +402,10 @@ def parse_peers_inline(html: str) -> tuple[list[dict[str, str]], dict[str, str]]
     if header_row is None:
         return [], {}
 
+    header_cells = header_row.find_all("th")
     headers: list[str] = []
     insights: dict[str, str] = {}
-    for i, th in enumerate(header_row.find_all("th")):
+    for th in header_cells:
         tip = th.select_one(".tooltip")
         description = _clean(tip.get_text()) if tip else ""
         if tip:
@@ -414,26 +417,57 @@ def parse_peers_inline(html: str) -> tuple[list[dict[str, str]], dict[str, str]]
         if unit_el:
             unit_el.decompose()
         label = _clean(th.get_text())
-        if i == 1 and label:
-            label = "Name"  # this header holds the industry name, not a column title
         if label and unit and unit.lower() not in label.lower():
             label = f"{label} {unit}"
         if label and th.get("data-column-group") == "key-insights":
             insights[label] = description
         headers.append(label)
 
+    if not headers:
+        return [], {}
+
+    # The company-name column is the first non-checkbox column. Today Screener
+    # puts the industry label (or "Company") directly in column 0; the older
+    # layout prepends an empty checkbox header, pushing the name to column 1.
+    name_idx = 0 if headers[0] else 1
+    if name_idx >= len(headers):
+        return [], {}
+    headers[name_idx] = "Name"
+    for i in range(name_idx):
+        headers[i] = ""
+
+    # Industry-specific "key insights" columns are only filled for close peers.
+    key_idx = [i for i, th in enumerate(header_cells)
+               if th.get("data-column-group") == "key-insights"]
+
     rows = []
     for tr in all_rows:
         if tr is header_row or not tr.find("td"):
             continue
+        # "Other similar companies" rows replace the key-insight cells with one
+        # colspan label (and the following row omits them), so those cells are
+        # absent; drop the label and realign by padding the missing columns.
+        for label in tr.select(".row-group-label"):
+            label.decompose()
         cells = tr.find_all("td")
-        row: dict[str, str] = {}
-        for h, td in zip(headers, cells):
-            if not h:
-                continue
+        cleaned: list[str] = []
+        for td in cells:
             for el in td.select(".tooltip"):
                 el.decompose()
-            row[h] = _clean(td.get_text())
+            cleaned.append(_clean(td.get_text()))
+        if not cleaned:
+            continue
+        name_value = cleaned[name_idx] if name_idx < len(cleaned) else ""
+        if name_value.lower().startswith("median:"):
+            continue
+        if key_idx and len(cleaned) == len(headers) - len(key_idx):
+            for i in key_idx:
+                cleaned.insert(i, "")
+        row: dict[str, str] = {}
+        for i, h in enumerate(headers):
+            if not h:
+                continue
+            row[h] = cleaned[i] if i < len(cleaned) else ""
         if row.get("Name"):
             rows.append(row)
     return rows, insights

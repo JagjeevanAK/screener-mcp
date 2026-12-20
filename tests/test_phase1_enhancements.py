@@ -264,6 +264,64 @@ def test_inline_peer_table_parses_clean_values():
     assert "50M+ Clients" in insights  # unit caption "clients" isn't appended twice
 
 
+CURRENT_PEERS = """
+<div id="peers"><table><tbody>
+<tr>
+  <th class="text"><div class="wrap-to-column">IT services firms</div></th>
+  <th data-column-group="key-insights"><span class="has-tooltip">
+    <span>BFSI mix</span><span class="tooltip">Financial services share of revenue</span>
+  </span></th>
+  <th><span class="has-tooltip"><span class="ink-600">Rs.</span><br>
+    <span>CMP</span><span class="tooltip">Current Price</span></span></th>
+  <th><span class="has-tooltip"><span>P/E</span>
+    <span class="tooltip">Price to Earning</span></span></th>
+</tr>
+<tr>
+  <td class="text"><div>TCS <span class="has-tooltip"><span class="icon-info"></span>
+    <span class="tooltip">Largest AI-led leader Long blurb about the company.</span></span></div></td>
+  <td data-column-group="key-insights">32%</td><td>2,540</td><td>16.8</td>
+</tr>
+<tr>
+  <td class="text"><div>Infosys</div></td><td data-column-group="key-insights">28%</td><td>1,099</td><td>14.1</td>
+</tr>
+<tr><td class="text">Median: 2 Co. Show all 2</td><td></td><td>1,272</td><td>20.3</td></tr>
+</tbody></table></div>
+"""
+
+
+def test_inline_peer_table_current_layout_skips_median_and_tooltips():
+    from screener_mcp.parsers.company import parse_peers_inline
+
+    rows, insights = parse_peers_inline(CURRENT_PEERS)
+    assert [r["Name"] for r in rows] == ["TCS", "Infosys"]
+    assert rows[0]["CMP Rs."] == "2,540"
+    assert rows[0]["P/E"] == "16.8"
+    assert rows[0]["BFSI mix"] == "32%"
+    assert insights["BFSI mix"] == "Financial services share of revenue"
+
+
+def test_inline_peer_table_realigns_other_similar_rows():
+    from screener_mcp.parsers.company import parse_peers_inline
+
+    html = """
+<div id="peers"><table><tbody>
+<tr>
+  <th><div>Paints</div></th>
+  <th data-column-group="key-insights"><span>Capacity</span></th>
+  <th><span>CMP</span></th><th><span>P/E</span></th>
+</tr>
+<tr><td>Close Peer</td><td>2.29</td><td>2,567</td><td>49.7</td></tr>
+<tr class="row-group-start"><td>Other One</td>
+  <td colspan="1" class="row-group-label">Other similar companies</td>
+  <td>117</td><td>116</td></tr>
+</tbody></table></div>
+"""
+    rows = {r["Name"]: r for r in parse_peers_inline(html)[0]}
+    assert rows["Close Peer"]["Capacity"] == "2.29"
+    assert rows["Other One"]["CMP"] == "117" and rows["Other One"]["P/E"] == "116"
+    assert rows["Other One"]["Capacity"] == ""
+
+
 def test_broad_industry_breadcrumb_counts_as_sector():
     from screener_mcp.core.indices import sector_index_for
     from screener_mcp.parsers.company import parse_overview, sector_breadcrumb
