@@ -1,6 +1,5 @@
-# Full install: core + document analysis. Installing this file pulls in
-# torch (via sentence-transformers), roughly 1-2GB.
-# For a lightweight install, use requirements-core.txt instead.
+# Full install: core + document analysis (pdfplumber for PDF text extraction).
+# For a lightweight install without document analysis, use requirements-core.txt instead.
 #
 # Core
 mcp>=2.3.0,<3.0.0
@@ -9,7 +8,6 @@ beautifulsoup4>=4.12.0
 lxml>=5.0.0
 
 # Document analysis (optional — required for ask_company_research, search_market_commentary)
-# Install with: pip install screener-mcp[ai]   or   pip install pdfplumber sentence-transformers chromadb
+# Install with: pip install screener-mcp[ai]   or   pip install pdfplumber
+# Retrieval uses stdlib SQLite FTS5 (no embeddings/vector DB).
 pdfplumber>=0.11.0
-chromadb>=0.5.0
-sentence-transformers>=3.0.0

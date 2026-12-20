@@ -5,15 +5,16 @@ Flow:
   1. Download PDF (with disk cache)
   2. Parse pages with pdfplumber
   3. Chunk into overlapping word segments
-  4. Embed with sentence-transformers (all-MiniLM-L6-v2, ~80 MB, runs locally)
-  5. Store in ChromaDB
-  6. Query: embed question → nearest-neighbour search → return top-k chunks
+  4. Write a page-marked plain-text copy to ~/.screener-mcp/text_cache for grep/read
+  5. Index chunks in SQLite FTS5 (BM25, tokenize='porter unicode61')
+  6. Query: sanitized FTS5 MATCH → BM25 ranking → rerank/dedupe → top-k chunks
 """
 
 import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,44 +22,49 @@ from typing import Optional
 
 import httpx
 
-from .cache_cleanup import maybe_cleanup_caches
-from .vector_store import get_vector_store
+from .cache_cleanup import maybe_cleanup_caches, text_cache_filename
+from .fts_store import FTSStore
 
 logger = logging.getLogger(__name__)
 
-_PDF_CACHE_DIR = Path.home() / ".screener-mcp" / "pdf_cache"
-# collection name → {source_url, last_indexed_at, content_sha256, etag, last_modified, content_length}
-_MANIFEST_PATH = Path.home() / ".screener-mcp" / "index_manifest.json"
+_HOME = Path(os.getenv("SCREENER_HOME", str(Path.home() / ".screener-mcp")))
+_PDF_CACHE_DIR = _HOME / "pdf_cache"
+_TEXT_CACHE_DIR = Path(os.getenv("SCREENER_TEXT_CACHE_DIR", str(_HOME / "text_cache")))
+# Document id (collection name) → {source_url, last_indexed_at, content_sha256, etag, last_modified, content_length}
+_MANIFEST_PATH = _HOME / "index_manifest.json"
+_INDEX_DB_PATH = Path(os.getenv("SCREENER_FTS_DB", str(_HOME / "fts_index.sqlite3")))
 _CHUNK_WORDS = 500
 _OVERLAP_WORDS = 60
-# Bump when text extraction or chunking changes: cached indexes built by an
-# older version are rebuilt on next use (the PDF itself stays disk-cached).
+# Bump when text extraction, chunking or the index format changes: cached
+# indexes built by an older version are rebuilt on next use (the PDF itself
+# stays disk-cached).
 # v2: column-aware extraction, mirrored/rotated text dropped.
-INDEX_VERSION = 2
+# v3: SQLite FTS5 (BM25) instead of ChromaDB embeddings.
+INDEX_VERSION = 3
 
-_embedder = None
-
-
-def _get_embedder():
-    global _embedder
-    if _embedder is None:
-        try:
-            from sentence_transformers import SentenceTransformer
-        except ImportError as err:
-            raise ImportError(
-                "sentence-transformers not installed. Run: pip install sentence-transformers\n"
-                "This is required for ask_company_research and search_market_commentary."
-            ) from err
-        _embedder = SentenceTransformer("all-MiniLM-L6-v2")
-    return _embedder
+_store: Optional[FTSStore] = None
 
 
-def _embed(texts: list[str]) -> list[list[float]]:
-    return _get_embedder().encode(texts, convert_to_numpy=True).tolist()
+def _get_store() -> FTSStore:
+    global _store
+    if _store is None or _store.db_path != Path(_INDEX_DB_PATH):
+        _store = FTSStore(Path(_INDEX_DB_PATH))
+    return _store
 
 
-def _embed_one(text: str) -> list[float]:
-    return _embed([text])[0]
+def _text_cache_path(doc_id: str) -> Path:
+    return _TEXT_CACHE_DIR / text_cache_filename(doc_id)
+
+
+def _write_text_cache(doc_id: str, pages: list[dict]) -> None:
+    """Plain-text copy with page markers so native grep/read can quote exactly."""
+    content = "\n\n".join(f"=== Page {p['page']} ===\n{p['text']}" for p in pages) + "\n"
+    try:
+        path = _text_cache_path(doc_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    except OSError as err:
+        logger.warning("Could not write text cache for %s: %s", doc_id, err)
 
 
 def _load_manifest() -> dict:
@@ -296,12 +302,17 @@ async def process_document(
 
     force=True re-downloads the PDF (bypassing the disk cache) and rebuilds the index.
     """
-    maybe_cleanup_caches(pdf_dir=_PDF_CACHE_DIR, manifest_path=_MANIFEST_PATH)
-    store = get_vector_store()
+    maybe_cleanup_caches(
+        pdf_dir=_PDF_CACHE_DIR,
+        text_dir=_TEXT_CACHE_DIR,
+        manifest_path=_MANIFEST_PATH,
+        fts_db=_INDEX_DB_PATH,
+    )
+    store = _get_store()
 
     info = get_index_info(collection_name) or {}
     current = info.get("index_version") == INDEX_VERSION
-    if not force and current and store.collection_exists(collection_name):
+    if not force and current and store.has_document(collection_name):
         n = store.count(collection_name)
         return {"status": "cached", "chunks": n, "freshness": await freshness(collection_name, url)}
 
@@ -318,27 +329,19 @@ async def process_document(
         if not chunks:
             return {"status": "error", "error": "Text extracted but produced no chunks"}
 
-        texts = [c["text"] for c in chunks]
-        embeddings = await loop.run_in_executor(None, _embed, texts)
+        _write_text_cache(collection_name, pages)
 
-        ids = [f"{collection_name}_{c['chunk_idx']}" for c in chunks]
-        metadatas = [
-            {
-                "pages": str(c["pages"]),
-                "page_start": c["page_start"],
-                **(extra_metadata or {}),
-            }
-            for c in chunks
-        ]
-
-        store.delete_collection(collection_name)
-        store.add_documents(collection_name, texts, embeddings, metadatas, ids)
+        indexed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        metadata = dict(extra_metadata or {})
+        metadata.setdefault("symbol", collection_name.split("_")[0])
+        store.add_document(collection_name, chunks, metadata, indexed_at)
 
         entry = {
             "index_version": INDEX_VERSION,
             "source_url": url,
-            "last_indexed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "last_indexed_at": indexed_at,
             "content_sha256": hashlib.sha256(pdf_bytes).hexdigest(),
+            "text_cache_file": text_cache_filename(collection_name),
             **validators,
         }
         _save_manifest_entry(collection_name, entry)
@@ -374,7 +377,7 @@ def _terms(text: str) -> set[str]:
 
 
 def rerank(chunks: list[dict], question: str, top_k: int) -> list[dict]:
-    """Re-order vector hits: penalise BRSR boilerplate (unless the question is
+    """Re-order BM25 hits: penalise BRSR boilerplate (unless the question is
     about ESG), reward chunks that contain the question's words, and keep
     at most one chunk per ~3-page window of a document so the answer draws on
     several sections instead of three overlapping chunks of one."""
@@ -428,15 +431,17 @@ def excerpt(text: str, question: str, max_chars: int = 900) -> str:
 
 
 async def query_document(collection_name: str, question: str, top_k: int = 5) -> list[dict]:
-    """Semantic search — returns top-k relevant chunks for a question."""
-    maybe_cleanup_caches(pdf_dir=_PDF_CACHE_DIR, manifest_path=_MANIFEST_PATH)
-    store = get_vector_store()
-    if not store.collection_exists(collection_name):
+    """BM25 full-text search — returns top-k relevant chunks for a question."""
+    maybe_cleanup_caches(
+        pdf_dir=_PDF_CACHE_DIR,
+        text_dir=_TEXT_CACHE_DIR,
+        manifest_path=_MANIFEST_PATH,
+        fts_db=_INDEX_DB_PATH,
+    )
+    store = _get_store()
+    if not store.has_document(collection_name):
         return []
-
-    loop = asyncio.get_event_loop()
-    q_embedding = await loop.run_in_executor(None, _embed_one, question)
-    chunks = store.query(collection_name, q_embedding, top_k=top_k * 3)
+    chunks = store.search([collection_name], question, top_k=top_k * 3)
     for c in chunks:
         c["collection"] = collection_name
     return rerank(chunks, question, top_k)
@@ -446,23 +451,34 @@ async def query_documents(
     collection_names: list[str], question: str, top_k: int = 5, top_k_per_collection: int = 5
 ) -> list[dict]:
     """
-    Semantic search across multiple document collections at once, merging
-    results by score. Each returned chunk's metadata carries whatever
-    extra_metadata (symbol, doc_type, label) was set when it was indexed,
-    so the caller can attribute each excerpt to its source document.
+    BM25 full-text search across multiple document ids at once, merging results
+    by score. Each returned chunk's metadata carries whatever extra_metadata
+    (symbol, doc_type, label) was set when it was indexed, so the caller can
+    attribute each excerpt to its source document.
     """
-    maybe_cleanup_caches(pdf_dir=_PDF_CACHE_DIR, manifest_path=_MANIFEST_PATH)
-    store = get_vector_store()
-    loop = asyncio.get_event_loop()
-    q_embedding = await loop.run_in_executor(None, _embed_one, question)
-
-    all_chunks: list[dict] = []
-    for name in collection_names:
-        if not store.collection_exists(name):
-            continue
-        chunks = store.query(name, q_embedding, top_k=top_k_per_collection * 3)
-        for c in chunks:
-            c["collection"] = name
-        all_chunks.extend(chunks)
-
+    maybe_cleanup_caches(
+        pdf_dir=_PDF_CACHE_DIR,
+        text_dir=_TEXT_CACHE_DIR,
+        manifest_path=_MANIFEST_PATH,
+        fts_db=_INDEX_DB_PATH,
+    )
+    store = _get_store()
+    names = [n for n in collection_names if n]
+    if not names:
+        return []
+    limit = max(top_k * 3, top_k_per_collection * 3 * len(names))
+    all_chunks = store.search(names, question, top_k=limit)
+    for c in all_chunks:
+        c["collection"] = c["metadata"].get("doc_id")
     return rerank(all_chunks, question, top_k)
+
+
+def indexed_documents(prefix: str = "") -> list[str]:
+    """Document ids that currently have chunks in the FTS5 index."""
+    maybe_cleanup_caches(
+        pdf_dir=_PDF_CACHE_DIR,
+        text_dir=_TEXT_CACHE_DIR,
+        manifest_path=_MANIFEST_PATH,
+        fts_db=_INDEX_DB_PATH,
+    )
+    return _get_store().list_documents(prefix=prefix)

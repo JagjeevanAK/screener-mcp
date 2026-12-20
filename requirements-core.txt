@@ -1,8 +1,8 @@
 # Core dependencies only — no document-analysis tools (ask_company_research,
 # search_market_commentary).
 #
-# Use this for a lightweight deploy where the full [ai] extras (pdfplumber,
-# chromadb, sentence-transformers — heavy, pulls in torch) aren't practical.
+# Use this for a lightweight deploy where the [ai] extra (pdfplumber for PDF
+# text extraction) isn't practical. Retrieval itself uses stdlib SQLite FTS5.
 mcp>=2.3.0,<3.0.0
 httpx>=0.27.0
 beautifulsoup4>=4.12.0

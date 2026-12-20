@@ -18,7 +18,7 @@ Python 3.11+. Work inside a virtualenv.
 python3.11 -m venv .venv && source .venv/bin/activate
 pip install --upgrade pip
 pip install -e ".[dev]"          # core + pytest
-# pip install -e ".[ai]"         # only if touching RAG/document tools (1–6 GB depending on platform, pulls torch)
+# pip install -e ".[ai]"         # only if touching RAG/document tools (adds pdfplumber)
 ```
 
 Run these before you call a change done (CI runs the same):
@@ -37,9 +37,9 @@ python run_server.py             # start the server over stdio
 ```
 
 - **CI installs core deps only, without `[ai]`.** That is deliberate. Code under
-  `src/` must import and the tests must pass without `pdfplumber`, `chromadb` or
-  `sentence-transformers`. Import those lazily inside functions, never at module
-  top level.
+  `src/` must import and the tests must pass without `pdfplumber`. Import it
+  lazily inside functions, never at module top level. Retrieval uses stdlib
+  `sqlite3` FTS5 (no embeddings or vector DB).
 - Tests must stay offline. Don't add tests that make network calls or need
   `SCREENER_USERNAME` / `SCREENER_PASSWORD`. Use `monkeypatch` and the HTML in
   `tests/fixtures/`.
@@ -56,7 +56,7 @@ python run_server.py             # start the server over stdio
 | `src/screener_mcp/core/company_page.py` | Symbol resolution, page fetch, consolidated → standalone fallback |
 | `src/screener_mcp/core/quality.py` | Missing-field detection and ratio sanity bounds |
 | `src/screener_mcp/core/nse_client.py` | NSE API client (raises `NSEError`) |
-| `src/screener_mcp/core/rag.py`, `vector_store.py` | Local PDF → chunks → embeddings → ChromaDB pipeline |
+| `src/screener_mcp/core/rag.py`, `fts_store.py`, `cache_cleanup.py` | Local PDF → chunks → SQLite FTS5 (BM25) pipeline, text cache, TTL cleanup |
 | `src/screener_mcp/parsers/` | HTML/JSON parsing for Screener pages |
 | `src/screener_mcp/client.py` | Screener.in HTTP client and login |
 | `src/screener_mcp/ui/` | Bundled MCP App dashboard (vendored JS; don't hand-edit `ext-apps-app-with-deps.js`) |

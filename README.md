@@ -39,8 +39,8 @@ An MCP (Model Context Protocol) server that gives Claude live access to [Screene
 Requires [uv](https://github.com/astral-sh/uv) — `pip install uv` or `brew install uv`.
 
 ```bash
-# 1. Pre-download the dependencies (one time; the [ai] extra pulls torch: ~1–2GB on macOS, up to ~6GB on Linux where the CUDA build is installed, so this can take several minutes)
-uvx --from 'screener-mcp[ai]' python -c "import chromadb, pdfplumber, sentence_transformers"
+# 1. Pre-download the dependencies (one time; the [ai] extra only adds pdfplumber — retrieval is stdlib SQLite FTS5)
+uvx --from 'screener-mcp[ai]' python -c "import pdfplumber"
 
 # 2. Register the server (fast now, because everything is cached)
 claude mcp add screener -s user -- uvx --from 'screener-mcp[ai]' screener-mcp
@@ -52,7 +52,7 @@ This installs the full server, including document analysis (annual reports, earn
 claude mcp add screener -s user -- uvx screener-mcp
 ```
 
-> **Core vs. `[ai]`:** the base package covers company data, screening, NSE announcements, and portfolio tracking. The `[ai]` extra adds `pdfplumber`, `chromadb`, and `sentence-transformers` (~1–2GB via torch on macOS; up to ~6GB on Linux, where the CUDA build of torch is pulled) to power `ask_company_research` and `search_market_commentary` (and the management-guidance part of `get_forward_outlook`). Without it, those tools return a "not installed" error — everything else works normally.
+> **Core vs. `[ai]`:** the base package covers company data, screening, NSE announcements, and portfolio tracking. The `[ai]` extra adds `pdfplumber` (a lightweight PDF text extractor — no torch, embeddings or vector database) to power `ask_company_research` and `search_market_commentary` (and the management-guidance part of `get_forward_outlook`). Indexing and search use Python's built-in `sqlite3` FTS5 (BM25). Without the extra, those tools return a "not installed" error — everything else works normally.
 
 > **Seeing a timeout or "failed to connect" after `claude mcp add`?** Skipping step 1 is the usual cause. Claude Code checks the server right after you add it, and the first-time `[ai]` download takes longer than its connection timeout. Nothing is broken: the download keeps going in the background. Wait a few minutes, then run `claude mcp list` (or `/mcp` inside Claude Code) and the server should show as connected. To give Claude Code more time on first start, launch it with a longer startup timeout, e.g. `MCP_TIMEOUT=300000 claude` (milliseconds).
 
@@ -151,7 +151,7 @@ Claude (Code / Desktop)
 ```bash
 # Full install (company research, screening, documents, everything)
 # Pre-download first so `claude mcp add` doesn't time out (see Quick start)
-uvx --from 'screener-mcp[ai]' python -c "import chromadb, pdfplumber, sentence_transformers"
+uvx --from 'screener-mcp[ai]' python -c "import pdfplumber"
 claude mcp add screener -s user -- uvx --from 'screener-mcp[ai]' screener-mcp
 
 # Lightweight install (skip document analysis)
@@ -358,7 +358,7 @@ Grouped by category. See [Example workflows](#example-workflows) for the ones yo
 
 ## Document analysis
 
-Document analysis (`[ai]` extra) uses a local RAG pipeline:
+Document analysis (`[ai]` extra, just `pdfplumber`) uses a local BM25 pipeline with no embeddings or vector DB:
 
 ```
 ask_company_research("TCS", "What are the key risks?", year=2024)
@@ -367,9 +367,12 @@ ask_company_research("TCS", "What are the key risks?", year=2024)
   2. Download and parse with pdfplumber — two-column pages are split at the
      gutter, rotated/mirrored decorative text is dropped
   3. Chunk into 500-word overlapping segments
-  4. Embed with sentence-transformers (runs locally, no API key needed)
-  5. Store in ChromaDB (~/.screener-mcp/chroma_db/)
-  6. Semantic search, re-ranked: question keywords boosted, BRSR boilerplate
+  4. Write a page-marked plain-text copy to ~/.screener-mcp/text_cache/
+     (<SYMBOL>_<doc>.txt) so native grep/read can verify exact quotes
+  5. Index chunks in SQLite FTS5 (tokenize='porter unicode61') at
+     ~/.screener-mcp/fts_index.sqlite3, with symbol/doc_id/page/indexed_at
+  6. Query: sanitized FTS5 MATCH (plain terms OR'd, "phrases", AND/OR, term*)
+     → BM25 ranking → re-ranked: question keywords boosted, BRSR boilerplate
      demoted (unless the question is about ESG), one hit per ~3-page window
   7. Return the top excerpts, each trimmed to ~900 characters around the
      question's terms, with document and page
@@ -377,7 +380,7 @@ ask_company_research("TCS", "What are the key risks?", year=2024)
 
 Results are cached — the same report isn't re-downloaded or re-processed. Indexes built by an older version of the pipeline are rebuilt automatically on next use (from the cached PDF). Each document's `freshness` reports `last_indexed_at`, the PDF's `content_sha256`, its `etag` / `last_modified`, and `source_changed` (a HEAD check against the live PDF; `null` when the server gives no validators). If a report was revised or refiled, pass `force_reindex=True` to rebuild the index. The manifest lives at `~/.screener-mcp/index_manifest.json`.
 
-The cache is self-cleaning: a sweep runs from the document tools at most once an hour and evicts PDFs, ChromaDB indexes (chunks) and stale price-history files older than `SCREENER_CACHE_TTL_DAYS` (default 7 days). Orphan indexes with no manifest record are dropped too, and the PDF cache is trimmed oldest-first to `SCREENER_CACHE_MAX_MB` (default 300 MB), so `~/.screener-mcp` stays bounded without manual cleanup. Evicted documents are simply re-indexed the next time they're requested.
+The cache is self-cleaning: a sweep runs from the document tools at most once an hour and evicts PDFs, FTS5 index rows, plain-text copies and stale price-history files older than `SCREENER_CACHE_TTL_DAYS` (default 7 days). Orphan index rows with no manifest record are dropped too, and the PDF cache is trimmed oldest-first to `SCREENER_CACHE_MAX_MB` (default 300 MB), so `~/.screener-mcp` stays bounded without manual cleanup. Evicted documents are simply re-indexed the next time they're requested.
 
 ---
 
@@ -511,8 +514,9 @@ Env vars:
 | `MCP_TRANSPORT` | `stdio` or `streamable-http` | `stdio` |
 | `PORT` / `MCP_PORT` | Port to listen on (HTTP transport only) | `8000` |
 | `MCP_HOST` | Bind address (HTTP transport only) | `127.0.0.1` (the Docker image sets `0.0.0.0`) |
-| `CHROMA_PERSIST_DIR` | Where the document-analysis vector store is cached | `~/.screener-mcp/chroma_db` |
-| `SCREENER_CACHE_TTL_DAYS` | Age after which cached PDFs, RAG indexes and price files are evicted (`0` disables age-based cleanup) | `7` |
+| `SCREENER_FTS_DB` | SQLite FTS5 database for document full-text search | `~/.screener-mcp/fts_index.sqlite3` |
+| `SCREENER_TEXT_CACHE_DIR` | Plain-text copies of parsed PDFs (page-marked) for grep/read | `~/.screener-mcp/text_cache` |
+| `SCREENER_CACHE_TTL_DAYS` | Age after which cached PDFs, FTS indexes, text copies and price files are evicted (`0` disables age-based cleanup) | `7` |
 | `SCREENER_CACHE_MAX_MB` | Size cap for the cached-PDF directory; oldest files are evicted first (`0` disables the cap) | `300` |
 | `SCREENER_CACHE_CLEANUP_INTERVAL_MIN` | Minimum minutes between automatic cache sweeps | `60` |
 | `SCREENER_CACHE_CLEANUP` | Set to `0` to disable automatic cache cleanup | `1` |
@@ -525,7 +529,7 @@ To get a public HTTPS URL, deploy this to any host that can run a long-lived Pyt
 
 ## Docker
 
-A `Dockerfile` is included. It installs the full `[ai]` extras (document analysis included) — expect a slow first build (several GB with torch; up to ~6GB on Linux).
+A `Dockerfile` is included. It installs the `[ai]` extra (document analysis via `pdfplumber`; retrieval is stdlib SQLite FTS5, so no torch/model downloads).
 
 ```bash
 # Build and tag the image
@@ -586,8 +590,9 @@ screener-mcp/
     │   ├── nse_client.py           # NSE India API (announcements, filings)
     │   ├── history.py              # Year-by-year series, computed ROE / debt-to-equity, CAGR
     │   ├── valuation_history.py    # Year-end P/E and P/B from Screener's chart API
-    │   ├── rag.py                  # PDF → chunk → embed → query pipeline
-    │   └── vector_store.py         # ChromaDB wrapper
+    │   ├── rag.py                  # PDF → chunk → FTS5 index → query pipeline
+    │   ├── fts_store.py            # SQLite FTS5 (BM25) store + query sanitizer
+    │   └── cache_cleanup.py        # TTL/size-cap retention for local caches
     ├── parsers/
     │   ├── company.py              # Screener.in company page parser
     │   └── screener.py             # Screen results parser
@@ -627,8 +632,8 @@ pytest
 The test suite is offline — no network, no Screener.in credentials — and checks that the tool registry and the docs still agree with each other. If you add or rename a tool, tests fail until you update `EXPECTED_TOOLS` in [`tests/test_tools.py`](tests/test_tools.py), the `server.py` docstring, and the README tool table.
 
 **Dependency files:**
-- `pyproject.toml` — the source of truth; `[ai]` extra adds document analysis
-- `requirements.txt` — full install (core + document analysis, pulls in torch)
+- `pyproject.toml` — the source of truth; `[ai]` extra adds `pdfplumber` for document analysis
+- `requirements.txt` — full install (core + document analysis)
 - `requirements-core.txt` — lightweight install, no document-analysis tools
 
 ---

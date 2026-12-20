@@ -444,7 +444,7 @@ async def _management_commentary(page: CompanyPage) -> dict:
     Raises ImportError if the [ai] extra isn't installed."""
     import importlib.util
 
-    missing = [m for m in ("pdfplumber", "chromadb", "sentence_transformers") if importlib.util.find_spec(m) is None]
+    missing = [m for m in ("pdfplumber",) if importlib.util.find_spec(m) is None]
     if missing:
         raise ImportError(f"missing: {', '.join(missing)}")
     from ..core.rag import process_document, query_document

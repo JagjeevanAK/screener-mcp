@@ -21,8 +21,8 @@ Tools exposed to Claude (30 total):
   get_full_analysis           — ALL data for deep-dive reasoning
   analyze_red_flags           — rule-based red-flag checks over the full history
   get_document_list           — list annual reports and earnings call transcripts
-  ask_company_research        — semantic search over annual reports / earnings calls (all, one type, or one document)
-  search_market_commentary    — semantic search for a question across multiple companies' indexed documents
+  ask_company_research        — BM25 full-text search over annual reports / earnings calls (all, one type, or one document)
+  search_market_commentary    — BM25 full-text search for a question across multiple companies' indexed documents
   get_company_announcements   — NSE corporate announcements, incl. credit and ESG rating actions and corporate actions
   get_bulk_deals              — NSE bulk deals by company, by investor name, or both
   get_insider_trading         — SEBI PIT promoter/KMP/designated-person trade disclosures
@@ -45,7 +45,8 @@ Setup:
   Without credentials, public data only (some metrics may be hidden).
 
   For document analysis (ask_company_research, search_market_commentary):
-    pip install pdfplumber sentence-transformers chromadb
+    pip install pdfplumber
+    (Retrieval uses stdlib SQLite FTS5/BM25 — no torch, embeddings or vector DB.)
 
 Run:
   python -m screener_mcp.server
@@ -806,18 +807,24 @@ async def ask_company_research(
 ) -> dict[str, Any]:
     """
     Ask a question over a company's annual reports and earnings-call
-    transcripts using semantic search — across all recent documents at once,
-    one document type, or a single document.
+    transcripts using BM25 full-text search (SQLite FTS5) — across all recent
+    documents at once, one document type, or a single document.
 
       ask_company_research("TCS", "How has capex strategy evolved?")      # 3 ARs + 4 calls
       ask_company_research("ITC", "Key regulatory risks", doc_type="annual_report")
       ask_company_research("TCS", "Key risks", year=2024)                 # one annual report
       ask_company_research("HDFCBANK", "NIM guidance", quarter="Q3FY25")  # one earnings call
 
-    Downloads and indexes the PDFs locally on first use (cached after that),
-    then returns the most relevant excerpts (each capped to ~900 characters,
-    with document and page) — BRSR/sustainability boilerplate is ranked down
-    unless the question is about ESG.
+    Question syntax: plain words are searched with BM25 (OR between terms,
+    common stopwords ignored); "quoted phrases" match exact word order, put
+    OR / AND between terms for boolean control, and a trailing * does prefix
+    matching (e.g. "APM OR gas cost" or "Q2 FY27" margins*).
+
+    Downloads, parses and indexes the PDFs locally on first use (cached after
+    that, with a page-marked plain-text copy in ~/.screener-mcp/text_cache for
+    grep/read), then returns the most relevant excerpts (each capped to ~900
+    characters, with document and page) — BRSR/sustainability boilerplate is
+    ranked down unless the question is about ESG.
 
     doc_type: "all" | "annual_report" | "earnings_call"
     year: one annual report (e.g. 2024) — implies doc_type="annual_report"
@@ -828,7 +835,7 @@ async def ask_company_research(
     force_reindex: re-download and rebuild the index (see each document's
         freshness.source_changed)
 
-    Requires the [ai] extra: pip install 'screener-mcp[ai]'
+    Requires the [ai] extra: pip install 'screener-mcp[ai]' (pdfplumber only)
     """
     return await _safe(_ask_company_research, ctx)(
         symbol, question, doc_type, year, quarter, pdf_url, max_annual_reports, max_earnings_calls, force_reindex,
@@ -843,16 +850,17 @@ async def search_market_commentary(
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     """
-    Semantic search for a question across MULTIPLE companies' already-indexed
-    documents at once — e.g. "which of these companies mentioned raw material
-    cost pressure in their recent earnings calls?"
+    BM25 full-text search for a question across MULTIPLE companies'
+    already-indexed documents at once — e.g. "which of these companies
+    mentioned raw material cost pressure in their recent earnings calls?"
 
+    Supports "quoted phrases", OR / AND and trailing * prefix matching.
     Only searches documents already indexed via ask_company_research for
     each symbol — it does NOT download new documents, so cost/latency stays bounded no matter how
     many symbols are passed. Run ask_company_research(symbol, ...) first for
     any symbol you want included that hasn't been indexed yet.
 
-    Requires: pip install pdfplumber sentence-transformers chromadb
+    Requires: pip install pdfplumber
 
     Examples:
       search_market_commentary("raw material cost pressure", ["TATASTEEL", "JSWSTEEL", "SAIL"])

@@ -1,4 +1,4 @@
-"""Offline tests for automatic document-cache retention (no chromadb needed)."""
+"""Offline tests for automatic document-cache retention (stdlib SQLite only)."""
 
 import hashlib
 import json
@@ -9,20 +9,23 @@ from datetime import datetime, timezone
 import pytest
 
 from screener_mcp.core import cache_cleanup
-from screener_mcp.core.cache_cleanup import cleanup_caches, maybe_cleanup_caches
+from screener_mcp.core.cache_cleanup import cleanup_caches, maybe_cleanup_caches, text_cache_filename
+from screener_mcp.core.fts_store import FTSStore
 
 
 class FakeStore:
-    def __init__(self, collections):
-        self.collections = set(collections)
+    """Minimal FTS-store double: only what cleanup_caches calls."""
+
+    def __init__(self, docs):
+        self.docs = set(docs)
         self.deleted = []
 
-    def list_collections(self, prefix=""):
-        return sorted(c for c in self.collections if c.startswith(prefix))
+    def list_documents(self, prefix=""):
+        return sorted(d for d in self.docs if d.startswith(prefix))
 
-    def delete_collection(self, name):
+    def delete_document(self, name):
         self.deleted.append(name)
-        self.collections.discard(name)
+        self.docs.discard(name)
 
 
 def _pdf_name(url: str) -> str:
@@ -39,7 +42,7 @@ def _manifest(tmp_path, entries):
     return path
 
 
-def test_stale_index_and_orphan_are_evicted_fresh_kept(tmp_path):
+def test_stale_index_text_and_pdf_evicted_fresh_kept(tmp_path):
     now = time.time()
     stale_url = "https://x/stale.pdf"
     fresh_url = "https://x/fresh.pdf"
@@ -53,13 +56,21 @@ def test_stale_index_and_orphan_are_evicted_fresh_kept(tmp_path):
     fresh_pdf = pdf_dir / _pdf_name(fresh_url)
     stale_pdf.write_bytes(b"old report")
     fresh_pdf.write_bytes(b"new report")
-    # Make the stale PDF look old too so mtime-based eviction agrees with manifest age.
     old_mtime = now - 30 * 86400
     os.utime(stale_pdf, (old_mtime, old_mtime))
+
+    text_dir = tmp_path / "text_cache"
+    text_dir.mkdir()
+    stale_txt = text_dir / text_cache_filename("OLD_2024_annual")
+    fresh_txt = text_dir / text_cache_filename("NEW_2026_annual")
+    stale_txt.write_text("=== Page 1 ===\nold", encoding="utf-8")
+    fresh_txt.write_text("=== Page 1 ===\nnew", encoding="utf-8")
+    os.utime(stale_txt, (old_mtime, old_mtime))
 
     store = FakeStore({"OLD_2024_annual", "NEW_2026_annual", "ORPHAN_2022_annual"})
     stats = cleanup_caches(
         pdf_dir=pdf_dir,
+        text_dir=text_dir,
         manifest_path=manifest_path,
         price_dir=tmp_path / "price_cache",
         store=store,
@@ -68,12 +79,53 @@ def test_stale_index_and_orphan_are_evicted_fresh_kept(tmp_path):
         max_mb=0,
     )
 
-    assert stats["collections_removed"] == ["OLD_2024_annual", "ORPHAN_2022_annual"]
-    assert store.collections == {"NEW_2026_annual"}
+    assert stats["indexes_removed"] == ["OLD_2024_annual", "ORPHAN_2022_annual"]
+    assert store.docs == {"NEW_2026_annual"}
     assert not stale_pdf.exists() and fresh_pdf.exists()
+    assert not stale_txt.exists() and fresh_txt.exists()
     assert stats["pdfs_removed"] == 1
+    assert stats["text_files_removed"] == 1
     remaining = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert set(remaining) == {"NEW_2026_annual"}
+
+
+def test_real_fts_rows_removed_on_ttl(tmp_path):
+    now = time.time()
+    db = tmp_path / "fts_index.sqlite3"
+    store = FTSStore(db)
+    store.add_document(
+        "OLD_2024_annual",
+        [{"text": "operating margins declined", "chunk_idx": 0, "pages": [1], "page_start": 1}],
+        {"symbol": "OLD", "doc_type": "annual_report", "label": "2024"},
+        _iso(now - 30 * 86400),
+    )
+    store.add_document(
+        "NEW_2026_annual",
+        [{"text": "margins recovered", "chunk_idx": 0, "pages": [1], "page_start": 1}],
+        {"symbol": "NEW", "doc_type": "annual_report", "label": "2026"},
+        _iso(now - 3600),
+    )
+    manifest_path = _manifest(tmp_path, {
+        "OLD_2024_annual": {"source_url": "https://x/old.pdf", "last_indexed_at": _iso(now - 30 * 86400)},
+        "NEW_2026_annual": {"source_url": "https://x/new.pdf", "last_indexed_at": _iso(now - 3600)},
+    })
+    text_dir = tmp_path / "text_cache"
+    text_dir.mkdir()
+    old_txt = text_dir / text_cache_filename("OLD_2024_annual")
+    old_txt.write_text("old", encoding="utf-8")
+
+    stats = cleanup_caches(
+        pdf_dir=tmp_path / "pdf_cache",
+        text_dir=text_dir,
+        manifest_path=manifest_path,
+        fts_db=db,
+        price_dir=tmp_path / "price_cache",
+        now=now,
+        ttl_days=7,
+    )
+    assert stats["indexes_removed"] == ["OLD_2024_annual"]
+    assert not old_txt.exists()
+    assert FTSStore(db).list_documents() == ["NEW_2026_annual"]
 
 
 def test_pdf_cache_size_cap_evicts_oldest_first(tmp_path):
@@ -91,6 +143,7 @@ def test_pdf_cache_size_cap_evicts_oldest_first(tmp_path):
     # Cap at ~800 bytes worth of MB: 0.0008 MB ≈ 838 bytes → one file must go.
     stats = cleanup_caches(
         pdf_dir=pdf_dir,
+        text_dir=tmp_path / "text_cache",
         manifest_path=manifest_path,
         price_dir=tmp_path / "price_cache",
         store=FakeStore(set()),
@@ -115,6 +168,7 @@ def test_stale_price_cache_files_cleaned(tmp_path):
 
     stats = cleanup_caches(
         pdf_dir=tmp_path / "pdf_cache",
+        text_dir=tmp_path / "text_cache",
         manifest_path=_manifest(tmp_path, {}),
         price_dir=price_dir,
         store=FakeStore(set()),
@@ -140,22 +194,26 @@ def test_ttl_zero_disables_age_eviction(tmp_path):
     store = FakeStore({"OLD_2024_annual"})
     stats = cleanup_caches(
         pdf_dir=pdf_dir,
+        text_dir=tmp_path / "text_cache",
         manifest_path=manifest_path,
         price_dir=tmp_path / "price_cache",
         store=store,
         now=now,
         ttl_days=0,
     )
-    assert stats["collections_removed"] == []
+    assert stats["indexes_removed"] == []
     assert pdf.exists()
 
 
-def test_maybe_cleanup_throttles_disables_and_swallows_errors(tmp_path, monkeypatch):
+def test_maybe_cleanup_throttles_disables_and_swallows_errors(monkeypatch):
     calls = []
 
     def fake_cleanup(**kwargs):
         calls.append(kwargs)
-        return {"collections_removed": [], "pdfs_removed": 0, "price_files_removed": 0, "bytes_freed": 0}
+        return {
+            "indexes_removed": [], "pdfs_removed": 0, "text_files_removed": 0,
+            "price_files_removed": 0, "bytes_freed": 0,
+        }
 
     monkeypatch.setattr(cache_cleanup, "cleanup_caches", fake_cleanup)
     monkeypatch.setattr(cache_cleanup, "_last_run", 0.0)

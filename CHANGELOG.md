@@ -3,10 +3,13 @@
 ## Unreleased
 
 ### Added
+- **Plain-text document cache:** after pdfplumber extracts a PDF, a cleaned
+  page-marked copy is written to `~/.screener-mcp/text_cache/<SYMBOL>_<doc>.txt`
+  so native grep/read tools can verify exact quotes instantly.
 - **Automatic document-cache cleanup:** the RAG tools now sweep
-  `~/.screener-mcp` at most once an hour and evict cached PDFs, ChromaDB
-  indexes (chunks), orphan collections and stale price-history files older than
-  `SCREENER_CACHE_TTL_DAYS` (default 7). The PDF cache is also capped at
+  `~/.screener-mcp` at most once an hour and evict cached PDFs, FTS5 index
+  rows, plain-text copies, orphan documents and stale price-history files older
+  than `SCREENER_CACHE_TTL_DAYS` (default 7). The PDF cache is also capped at
   `SCREENER_CACHE_MAX_MB` (default 300 MB, oldest first); throttle with
   `SCREENER_CACHE_CLEANUP_INTERVAL_MIN` or disable with
   `SCREENER_CACHE_CLEANUP=0`.
@@ -32,6 +35,21 @@
   returns the P&L as % of sales or the balance sheet as % of total assets.
   `profit_loss` and `cash_flow` also return `data.derived`: net margin,
   interest coverage, FCF margin and cash conversion.
+
+### Changed
+- **Document search now uses SQLite FTS5 (BM25) instead of ChromaDB +
+  sentence-transformers.** Chunks are indexed in a local FTS5 virtual table
+  (`tokenize='porter unicode61'`) at `~/.screener-mcp/fts_index.sqlite3` with
+  `symbol`, `doc_id`, `page`, `indexed_at` metadata and queried with `bm25()`;
+  user queries are sanitized (hyphens/special chars can't cause FTS5 syntax
+  errors) while supporting `OR`/`AND`, `"phrases"` and `term*` prefixes. The
+  existing keyword boost, BRSR penalty, 3-page-window dedupe and reranking are
+  unchanged, and the 7-day cache cleanup now also removes FTS5 rows and
+  plain-text copies.
+- **Dropped `chromadb`, `sentence-transformers` and `torch`.** The `[ai]` extra
+  now only needs `pdfplumber`, removing the 1–2 GB ML dependency footprint and
+  the embedding-model cold-start delay. `INDEX_VERSION` is bumped to 3 so
+  older cached indexes rebuild on next use.
 
 ### Fixed
 - **Peer comparison failed with HTTP 405.** Screener now renders the peer

@@ -126,9 +126,9 @@ def test_every_theme_is_documented_in_readme():
 
 def test_core_import_needs_no_optional_ai_dependencies():
     """
-    The server must import with only the core deps installed; pdfplumber,
-    chromadb and sentence-transformers are optional extras and the
-    document-analysis tools raise a clear ImportError at call time instead.
+    The server must import with only the core deps installed; pdfplumber is an
+    optional extra and the document-analysis tools raise a clear ImportError
+    at call time instead. (Retrieval itself is stdlib SQLite FTS5.)
     """
     import importlib
 

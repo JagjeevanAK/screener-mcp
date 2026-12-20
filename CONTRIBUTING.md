@@ -19,7 +19,7 @@ source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
 # For document analysis tools (ask_company_research, search_market_commentary)
-pip install -e ".[ai]"           # adds pdfplumber, chromadb, sentence-transformers
+pip install -e ".[ai]"           # adds pdfplumber (retrieval is stdlib SQLite FTS5)
 ```
 
 Add credentials to `~/.zshrc` or `~/.bashrc`:
@@ -78,8 +78,9 @@ screener-mcp/
     │   ├── nse_client.py              # NSE India API client (announcements, filings)
     │   ├── history.py                 # Year-by-year series, computed ROE / debt-to-equity, CAGR
     │   ├── valuation_history.py       # Year-end P/E and P/B from Screener's chart API
-    │   ├── rag.py                     # PDF processing + semantic search pipeline
-    │   └── vector_store.py            # ChromaDB wrapper for document indexing
+    │   ├── rag.py                     # PDF processing + BM25 full-text search pipeline
+    │   ├── fts_store.py               # SQLite FTS5 store + query sanitizer
+    │   └── cache_cleanup.py           # TTL/size-cap retention for local caches
     ├── parsers/
     │   ├── company.py                 # Parses Screener.in company HTML
     │   └── screener.py                # Parses stock screener result HTML/JSON
@@ -232,9 +233,10 @@ PDF URL
   → pdfplumber: extract text per page (split two-column pages at the gutter,
     drop rotated/mirrored glyphs)
   → chunk: 500-word segments with 60-word overlap
-  → sentence-transformers: embed each chunk (all-MiniLM-L6-v2, ~80 MB, local)
-  → ChromaDB: store with page metadata (cached to ~/.screener-mcp/chroma_db/)
-  → query: embed question → nearest neighbours → rerank (keyword boost,
+  → write page-marked plain text to ~/.screener-mcp/text_cache/<doc>.txt
+  → SQLite FTS5 (BM25, porter unicode61): store chunks + symbol/doc_id/page/indexed_at
+    (~/.screener-mcp/fts_index.sqlite3)
+  → query: sanitize FTS5 MATCH → BM25 ranking → rerank (keyword boost,
     BRSR penalty, one hit per ~3-page window)
   → return ~900-character excerpts for Claude to reason over
 

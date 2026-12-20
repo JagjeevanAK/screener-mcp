@@ -2,7 +2,7 @@
 Document analysis tools — annual reports and earnings call transcripts.
 
 Fetches document links from Screener.in, downloads PDFs, and answers
-questions via semantic search (RAG: chromadb + sentence-transformers).
+questions via BM25 full-text search (stdlib SQLite FTS5).
 """
 
 import logging
@@ -13,8 +13,7 @@ from bs4 import BeautifulSoup
 from ..core.company_page import fetch_company_page
 from ..core.envelope import ToolError, ToolResult
 from ..core.nse_client import NSEError, get_nse_client
-from ..core.rag import excerpt, process_document, query_documents
-from ..core.vector_store import get_vector_store
+from ..core.rag import excerpt, indexed_documents, process_document, query_documents
 
 logger = logging.getLogger(__name__)
 
@@ -383,9 +382,9 @@ async def search_market_commentary(
     top_k_per_symbol: int = 3,
 ) -> str:
     """
-    Semantic search for a question across MULTIPLE companies' cached documents
-    at once — e.g. "which of these companies mentioned raw material cost
-    pressure in their recent earnings calls?"
+    BM25 full-text search for a question across MULTIPLE companies' cached
+    documents at once — e.g. "which of these companies mentioned raw material
+    cost pressure in their recent earnings calls?""
 
     This searches whatever has already been indexed via ask_company_research
     for each symbol — it never downloads new documents, to keep it fast and
@@ -393,14 +392,13 @@ async def search_market_commentary(
     ask_company_research(symbol, ...) first for any symbol you want included
     that hasn't been indexed yet.
     """
-    store = get_vector_store()
     symbols = [s.upper() for s in symbols]
 
     results_by_symbol: dict[str, list[dict]] = {}
     uncached_symbols: list[str] = []
 
     for sym in symbols:
-        collections = store.list_collections(prefix=f"{sym}_")
+        collections = indexed_documents(prefix=f"{sym}_")
         if not collections:
             uncached_symbols.append(sym)
             continue
