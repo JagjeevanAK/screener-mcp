@@ -11,6 +11,7 @@ import httpx
 
 from ..client import get_client
 from ..core import history as hist
+from ..core import derived
 from ..core.company_page import CompanyPage, fetch_company_page, search_candidates
 from ..core.envelope import ToolError, ToolResult
 from ..core.numbers import blank_to_none, to_number
@@ -36,6 +37,8 @@ from ..parsers.company import (
     parse_shareholding,
     parse_peers,
     parse_peers_ajax,
+    parse_peers_inline,
+    sector_breadcrumb,
     parse_pros_cons,
     parse_warehouse_id,
     pledged_pct,
@@ -177,12 +180,52 @@ async def _computed_ratio_rows(page: CompanyPage, years: list[str], financial: b
     return [r for r in rows if any(v is not None for v in r["values"])]
 
 
-async def statement_data(page: CompanyPage, statement: str, years: int = 5) -> tuple[dict, list[str], list[str], str | None]:
+COMMON_SIZE_BASE = {
+    "profit_loss": ("Sales", "Revenue"),
+    "balance_sheet": ("Total Assets",),
+}
+
+
+def _numeric_rows(rows: list[dict]) -> list[dict]:
+    return [{**r, "values": [_num_or_raw(v) for v in r["values"]]} for r in rows]
+
+
+def _add_derived(page: CompanyPage, data: dict) -> None:
+    """Net margin / interest coverage (P&L) and FCF margin / cash conversion
+    (cash flow), computed from the statements on the page."""
+    if data["statement"] == "profit_loss":
+        rows = derived.profit_loss_derived(data["rows"])
+    elif data["statement"] == "cash_flow":
+        pl_years, pl_rows, _ = split_ttm(parse_profit_loss(page.html))
+        rows = derived.cash_flow_derived(data["years"], data["rows"], pl_years, _numeric_rows(pl_rows))
+    else:
+        return
+    if rows:
+        data["derived"] = rows
+
+
+def _apply_common_size(data: dict, warnings: list[str], missing: list[str]) -> None:
+    rows, base = derived.common_size(data["rows"], COMMON_SIZE_BASE[data["statement"]])
+    if base is None:
+        missing.append("common_size")
+        warnings.append("Common-size view unavailable: the statement has no "
+                        f"{' / '.join(COMMON_SIZE_BASE[data['statement']])} row to divide by.")
+        return
+    data.update(view="common_size", units=f"% of {base}", rows=rows)
+
+
+async def statement_data(page: CompanyPage, statement: str, years: int = 5,
+                         view: str = "values") -> tuple[dict, list[str], list[str], str | None]:
     """One statement as structured data → (data, warnings, missing, reason).
 
     `years` counts fiscal years; the P&L's TTM column is returned separately
-    as `ttm`, never as one of the years.
+    as `ttm`, never as one of the years. view="common_size" returns the P&L
+    as % of sales or the balance sheet as % of total assets.
     """
+    if view not in ("values", "common_size"):
+        raise ToolError(f"Invalid view '{view}'. Choose 'values' or 'common_size'.", "invalid_input")
+    if view == "common_size" and statement not in COMMON_SIZE_BASE:
+        raise ToolError("view='common_size' works for profit_loss and balance_sheet only.", "invalid_input")
     fn, title = STATEMENTS[statement]
     years = max(1, min(int(years or 5), MAX_YEARS))
     fiscal, rows, ttm = split_ttm(fn(page.html))
@@ -228,7 +271,10 @@ async def statement_data(page: CompanyPage, statement: str, years: int = 5) -> t
         data["row_sources"] = {r["label"]: _RATIO_SOURCES["screener"] for r in rows}
         data["row_sources"].update({r["label"]: _RATIO_SOURCES[r["label"]] for r in computed})
     else:
-        data["rows"] = [{**r, "values": [_num_or_raw(v) for v in r["values"]]} for r in rows]
+        data["rows"] = _numeric_rows(rows)
+        _add_derived(page, data)
+        if view == "common_size":
+            _apply_common_size(data, warnings, missing)
     return data, warnings, missing, None
 
 
@@ -237,19 +283,28 @@ async def get_financials(
     statement: Literal["profit_loss", "balance_sheet", "cash_flow", "ratios"] = "profit_loss",
     financial_type: FinancialType = "consolidated",
     years: int = 5,
+    view: str = "values",
 ) -> ToolResult:
     page = await fetch_company_page(symbol, financial_type)
-    data, warnings, missing, reason = await statement_data(page, statement, years)
+    data, warnings, missing, reason = await statement_data(page, statement, years, view)
     return page_result(page, data, warnings=warnings, missing=missing, reason=reason)
 
 
 QUARTERS = 8
+# Screener's page usually carries 12-13 quarters; anything beyond what it
+# shows is reported in quarters_note rather than padded.
+MAX_QUARTERS = 20
 
 
-def quarterly_data(page: CompanyPage) -> tuple[dict, list[str], str | None]:
-    """Last 8 quarters → (data, missing, reason)."""
+def clamp_quarters(n: int | None, default: int = QUARTERS) -> int:
+    return max(1, min(int(n or default), MAX_QUARTERS))
+
+
+def quarterly_data(page: CompanyPage, n: int = QUARTERS) -> tuple[dict, list[str], str | None]:
+    """Last `n` quarters → (data, missing, reason)."""
     table = parse_quarterly_results(page.html)
-    quarters = table.get("years", [])[-QUARTERS:]
+    available = table.get("years", [])
+    quarters = available[-n:]
     rows = table.get("rows", [])
     data = {
         "symbol": page.symbol,
@@ -258,15 +313,18 @@ def quarterly_data(page: CompanyPage) -> tuple[dict, list[str], str | None]:
         "quarters": quarters,
         "rows": _table_rows(rows, "label", len(quarters)) if quarters else [],
     }
+    if quarters and len(available) < n:
+        data["quarters_note"] = f"Only {len(available)} quarter(s) are on the source page."
     if not quarters or not any(v for r in rows for v in r.get("values", [])):
         return data, ["quarterly_results"], (
             f"Source page returned no quarterly results for {page.symbol} [{page.financial_type}].")
     return data, [], None
 
 
-async def get_quarterly_results(symbol: str, financial_type: FinancialType = "consolidated") -> ToolResult:
+async def get_quarterly_results(symbol: str, financial_type: FinancialType = "consolidated",
+                                quarters: int = QUARTERS) -> ToolResult:
     page = await fetch_company_page(symbol, financial_type)
-    data, missing, reason = quarterly_data(page)
+    data, missing, reason = quarterly_data(page, clamp_quarters(quarters))
     return page_result(page, data, missing=missing, reason=reason)
 
 
@@ -315,7 +373,8 @@ def shareholding_data(page: CompanyPage, n: int = SHAREHOLDING_QUARTERS) -> tupl
     """Shareholding table + per-category trends + promoter / pledge assessment
     → (data, missing, reason)."""
     table = parse_shareholding(page.html)
-    quarters = table.get("quarters", [])[-n:]
+    available = table.get("quarters", [])
+    quarters = available[-n:]
     rows = _table_rows(table.get("rows", []), "category", len(quarters)) if quarters else []
     data: dict = {
         "symbol": page.symbol,
@@ -323,6 +382,8 @@ def shareholding_data(page: CompanyPage, n: int = SHAREHOLDING_QUARTERS) -> tupl
         "quarters": quarters,
         "rows": rows,
     }
+    if quarters and len(available) < n:
+        data["quarters_note"] = f"Only {len(available)} quarter(s) are on the source page."
     if not quarters or not rows:
         return data, ["shareholding"], f"Source page returned no shareholding table for {page.symbol}."
 
@@ -342,34 +403,37 @@ def shareholding_data(page: CompanyPage, n: int = SHAREHOLDING_QUARTERS) -> tupl
     return data, [], None
 
 
-async def get_shareholding(symbol: str) -> ToolResult:
+async def get_shareholding(symbol: str, quarters: int = SHAREHOLDING_QUARTERS) -> ToolResult:
     page = await fetch_company_page(symbol, "standalone")
-    data, missing, reason = shareholding_data(page)
+    data, missing, reason = shareholding_data(page, clamp_quarters(quarters, SHAREHOLDING_QUARTERS))
     return page_result(page, data, missing=missing, reason=reason)
 
 
 async def peers_data(page: CompanyPage) -> tuple[dict, list[str], str | None]:
     """Peer table → (data, missing, reason)."""
-    client = await get_client()
-    # Screener.in's real peer table is loaded client-side via an AJAX call
-    # keyed on the company's "warehouse id" (distinct from its numeric id):
-    #   POST /api/company/{warehouse_id}/peers/   (GET returns 405)
-    warehouse_id = parse_warehouse_id(page.html)
-    peers: list[dict[str, str]] = []
+    # Since Dec 2026 Screener renders the peer table inline in the company
+    # page, so read that first. Keep the AJAX endpoint as a fallback — it is
+    # POST-only with a CSRF token now (GET returns 405), and logged-out
+    # sessions get 403, so degrade to "no peers" with a reason instead of
+    # failing callers like get_full_analysis.
+    peers, insights = parse_peers_inline(page.html)
     upstream_reason: str | None = None
-    if warehouse_id:
-        try:
-            peers = parse_peers_ajax(await client.post_html(
-                f"/api/company/{warehouse_id}/peers/",
-                referer=f"https://www.screener.in/company/{page.symbol}/",
-            ))
-        except httpx.HTTPStatusError as e:
-            # Logged-out sessions get 403 from this endpoint. Degrade to "no
-            # peers" so callers like get_full_analysis still return everything else.
-            code = e.response.status_code
-            upstream_reason = f"Screener.in's peer-comparison endpoint returned HTTP {code}."
-            if code in (401, 403) and not client.logged_in:
-                upstream_reason += " It needs a logged-in session: set SCREENER_USERNAME and SCREENER_PASSWORD."
+    if not peers:
+        warehouse_id = parse_warehouse_id(page.html)
+        if warehouse_id:
+            client = await get_client()
+            try:
+                peers = parse_peers_ajax(await client.post_html(
+                    f"/api/company/{warehouse_id}/peers/",
+                    referer=f"https://www.screener.in/company/{page.symbol}/",
+                ))
+            except httpx.HTTPStatusError as e:
+                code = e.response.status_code
+                upstream_reason = f"Screener.in's peer-comparison endpoint returned HTTP {code}."
+                if code in (401, 403) and not client.logged_in:
+                    upstream_reason += " It needs a logged-in session: set SCREENER_USERNAME and SCREENER_PASSWORD."
+            except Exception as e:
+                upstream_reason = f"Screener's peer endpoint failed ({type(e).__name__})."
     if not peers:
         # Logged-out pages only carry an empty placeholder table, which parses
         # to blank rows; drop those so "no peers" is reported as missing.
@@ -384,10 +448,15 @@ async def peers_data(page: CompanyPage) -> tuple[dict, list[str], str | None]:
         "columns": columns,
         "rows": [{c: _num_or_raw(r.get(c)) if c != "Name" else r.get(c) for c in columns} for r in rows],
     }
+    if insights:
+        data["industry_kpi_columns"] = insights
+    breadcrumb = sector_breadcrumb(page.html)
+    if breadcrumb and not sectors:
+        data["sector_context"] = breadcrumb
     if sectors:
         data["sector_context"] = {s["Sector Level"]: s["Name"] for s in sectors}
     if not rows:
-        return data, ["peers"], upstream_reason or "Screener.in's peer-comparison endpoint returned no rows."
+        return data, ["peers"], upstream_reason or "Screener.in's page has no peer-comparison rows."
     return data, [], None
 
 
