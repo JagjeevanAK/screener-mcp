@@ -5,7 +5,8 @@ Screener changes its HTML without notice, and a parser that silently stops
 matching is exactly how blank-but-"ok" data happened before. This script calls
 the real tools against a few known companies and asserts the results still
 look right. It runs daily in CI (.github/workflows/canary.yml) with no
-credentials; a failure opens a GitHub issue.
+credentials; a failure opens a GitHub issue. Login-gated checks (saved screens,
+investor pages) run when a session/credentials are available and skip in CI.
 
   python scripts/canary.py            # exit 1 if any hard check fails
 
@@ -192,10 +193,41 @@ async def forward_outlook():
     _check(any(y.get("revision_trend") for y in est["years"]), "Yahoo EPS revision trend missing for BEL")
 
 
+async def saved_screens():
+    d = _ok(await server.list_saved_screens(), "saved screens")
+    _check(isinstance(d.get("screens"), list), f"saved screens list is not a list: {d}")
+    if d["screens"]:
+        first = d["screens"][0]
+        _check(first.get("id") and first.get("url"), f"saved screen missing id/url: {first}")
+        detail = _ok(await server.get_saved_screen(str(first["id"])), "saved screen detail")
+        _check(detail.get("id") == first["id"] and detail.get("name"),
+               f"saved screen detail did not parse: {detail}")
+        _check(detail.get("query") and detail.get("results_count") is not None,
+               f"saved screen query/result count missing: {detail}")
+
+
+async def investor_page():
+    env = await server.get_investor_holdings(
+        "https://www.screener.in/people/149987/massachusetts-institute-of-technology/"
+    )
+    d = _ok(env, "investor page")
+    _check(d["investor"].get("name"), f"investor name missing: {d['investor']}")
+    sections = [d.get("bulk_deals"), d.get("block_deals"), d.get("mid_quarter_filings")]
+    _check(any(section is not None for section in sections),
+           "all deal / mid-quarter sections missing — investor page layout changed")
+    quarterly = d["shareholdings"].get("quarterly")
+    yearly = d["shareholdings"].get("yearly")
+    _check(any(table and table.get("periods") for table in (quarterly, yearly)),
+           "quarterly/yearly shareholding tables not parsed")
+
+
 HARD = [overview_consolidated, overview_standalone_fallback, financial_tables, symbol_resolution,
         technical_screen, sector_compare, peers, relative_valuation, moat_signals, shareholding_and_pledge,
         sector_theme]
 SOFT = [nse_announcements, news_feed, analyst_consensus, forward_outlook]  # third-party feeds: warn, don't fail
+# These pages require a signed-in Screener.in session. CI has no credentials, so
+# they run locally / whenever credentials are configured and skip otherwise.
+GATED = [saved_screens, investor_page]
 
 
 async def main() -> int:
@@ -203,11 +235,22 @@ async def main() -> int:
     try:
         await screener_reachable()
         print("PASS  screener_reachable")
-        hard = HARD
+        hard = list(HARD)
     except AssertionError as e:
         print(f"FAIL  screener_reachable: {e}")
         failures.append(("screener_reachable", str(e)))
         hard = []
+    if hard:
+        from screener_mcp.client import get_client
+        try:
+            signed_in = (await get_client()).logged_in
+        except Exception:
+            signed_in = False
+        if signed_in:
+            hard.extend(GATED)
+        else:
+            for check in GATED:
+                print(f"SKIP  {check.__name__} (requires Screener.in login)")
     for check, bucket in [(c, failures) for c in hard] + [(c, soft_failures) for c in SOFT]:
         try:
             await check()

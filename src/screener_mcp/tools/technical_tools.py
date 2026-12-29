@@ -535,7 +535,8 @@ async def get_52_week_low_candidates(
         if not client.logged_in and not universe:
             warnings.append(
                 f"No Screener login — scanning the {INDICES[DEFAULT_UNIVERSE][2]} constituents instead "
-                "of the whole market. Set SCREENER_USERNAME/SCREENER_PASSWORD for a market-wide scan."
+                "of the whole market. Call screener_login (or set SCREENER_USERNAME/SCREENER_PASSWORD) "
+                "for a market-wide scan."
             )
 
         def quality(c):

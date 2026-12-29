@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<body>
+<main class="container">
+  <form method="POST">
+    <input name="csrfmiddlewaretoken" type="hidden" value="csrf-edit-secret">
+    <input type="hidden" name="latest" id="id_latest" value="False">
+    <input type="hidden" name="query" id="id_query" value="YOY Quarterly sales growth &gt;20% AND Price to Earning &lt;40">
+    <input type="hidden" name="sort" id="id_sort" value="yoy quarterly sales growth">
+    <input type="hidden" name="order" id="id_order" value="desc">
+    <input type="text" name="name" id="id_name" value="fast mover canslim c" maxlength="50" required="">
+    <textarea name="description" id="id_description" cols="40" rows="3" required="">
+companies with sales growth of 20% and PAT growth of 30%+</textarea>
+    <input type="checkbox" name="public" id="id_public">
+    <button type="submit">Save Changes</button>
+    <button type="submit" name="save-as-new">Save as new Screen</button>
+  </form>
+</main>
+</body>
+</html>

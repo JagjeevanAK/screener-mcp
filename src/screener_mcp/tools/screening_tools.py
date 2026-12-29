@@ -148,17 +148,18 @@ def theme_catalog() -> str:
 
 
 _LOGIN_REQUIRED_MSG = """
-**Login required for stock screening.**
+**Screener.in sign-in required for stock screening.**
 
-Stock screening on Screener.in requires a free account. To enable it:
+Call `screener_login()` to sign in with your free Screener.in account — a
+sign-in form opens in the chat and the session is saved, so you won't need to
+sign in again on every screen. The password is never shown to the assistant
+or stored; only the session cookie is saved locally.
 
-1. Register for free at https://www.screener.in/register/
-2. Set these environment variables before starting the MCP server:
-   ```
-   SCREENER_USERNAME=your@email.com
-   SCREENER_PASSWORD=yourpassword
-   ```
-3. Restart the MCP server.
+No account yet? Register for free at https://www.screener.in/register/, then
+call `screener_login()`.
+
+If the client can't show the form (or you prefer environment variables), set
+`SCREENER_USERNAME` and `SCREENER_PASSWORD` and restart the MCP server.
 
 **Query you tried**: `{query}`
 
@@ -329,8 +330,10 @@ async def screen_stocks(
             _LOGIN_REQUIRED_MSG.format(query=query).strip(),
             "login_required",
             query=query,
-            hint="Technical-only queries (e.g. 'RSI < 30 AND Price above 200 DMA') run without "
-                 "login against an index universe such as nifty500.",
+            next_tool="screener_login",
+            hint="Call screener_login() to show the sign-in form. Technical-only queries "
+                 "(e.g. 'RSI < 30 AND Price above 200 DMA') run without login against an "
+                 "index universe such as nifty500.",
         ) from None
 
     if guard_used:

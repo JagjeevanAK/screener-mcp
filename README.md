@@ -82,16 +82,17 @@ If these return real data, the server is working end to end.
 ## What it provides
 
 - **Company research** — financials (incl. year-end P/E, P/B, ROE and debt-to-equity history), shareholding trends with promoter/pledge assessment, peer comparison, rule-based red-flag checks (no login required)
-- **Stock screening** — custom Screener.in-style queries with `AND` / `OR` / parentheses, pre-built thematic screens (sector themes start from the companies actually in the sector), and technical clauses (52-week distance, RSI, DMA, volume spikes). Junk rows are filtered out by default. Fundamental screens need a free Screener.in login; technical-only screens don't
+- **Stock screening** — custom Screener.in-style queries with `AND` / `OR` / parentheses, pre-built thematic screens (sector themes start from the companies actually in the sector), and technical clauses (52-week distance, RSI, DMA, volume spikes). Junk rows are filtered out by default. Fundamental screens need a free Screener.in login — `screener_login` pops a sign-in form in the chat and saves the session, so it's one step; technical-only screens don't need a login
+- **Saved screens** — list, read, save and update your own Screener.in screens (they appear under "Your screens" in Screener.in's GUI), with the query, description and privacy setting preserved
 - **Price-action context** — quality stocks near 52-week lows in one call, and a stock's move vs its sector index and the Nifty 50
 - **Valuation & quality context** — P/E and ROCE vs the industry median for up to 20 stocks at once, and moat proxies: revenue share, rank, industry concentration, and how durable returns and margins have been
 - **Forward-looking & Street view** — analyst EPS/revenue estimates and target prices, order wins and capex filings, management guidance from earnings calls, and recent news
 - **Document analysis** — ask questions over annual reports and earnings call transcripts using a local RAG pipeline
-- **Corporate events** — NSE announcements (incl. credit and ESG rating actions), bulk deals by company or investor, insider trading disclosures
+- **Corporate events** — NSE announcements (incl. credit and ESG rating actions), bulk deals by company or investor, insider trading disclosures, and Screener.in investor pages (shareholding history, bulk/block deals, mid-quarter filings)
 - **Market & research** — commodity price context, local research notes
 - **Portfolio** — a private, local holdings tracker with live P&L
 
-30 tools in total — full reference [below](#tools--30-total). Every tool returns the same [response envelope](#response-envelope), so partial or degraded data is always explicit.
+36 tools in total — full reference [below](#tools--36-total). Every tool returns the same [response envelope](#response-envelope), so partial or degraded data is always explicit.
 
 Two prompts — `deep_dive(symbol)` and `value_screen(min_roce, max_pe)` — package common research workflows; clients that support MCP prompts show them as slash commands.
 
@@ -199,7 +200,7 @@ Claude Desktop does **not** inherit your shell environment, so credentials must 
 
 **4.** Quit Claude Desktop completely (**Cmd+Q** on macOS) and reopen it.
 
-**5.** Check the tools icon in the message composer — `screener` should list its 30 tools. Then ask: `"Search for Asian Paints"`.
+**5.** Check the tools icon in the message composer — `screener` should list its 36 tools. Then ask: `"Search for Asian Paints"`.
 
 > Server not showing up? Check **Settings → Developer** for its status, and the logs at `~/Library/Application Support/Claude/logs/mcp-server-screener.log` (macOS) or `%APPDATA%\Claude\logs\` (Windows). Invalid JSON — often a stray trailing comma — makes Claude Desktop skip every server silently.
 
@@ -256,24 +257,26 @@ For remote/network deployment rather than a local stdio process, see [Remote HTT
 | Capability | Needs Screener.in login? |
 |---|:---:|
 | Company research (financials, ratios, shareholding, peers, red flags) | No |
-| Stock screening with fundamental clauses (`screen_stocks`, `screen_by_theme`) | Yes |
+| Stock screening with fundamental clauses (`screen_stocks`, `screen_by_theme`), saved screens, and investor pages | Yes — sign in once via `screener_login` (or set env vars) |
 | Technical-only screens, `get_52_week_low_candidates`, `compare_to_sector` | No (a login lets `get_52_week_low_candidates` scan the whole market instead of an index) |
 | `get_relative_valuation`, `get_moat_signals`, `get_forward_outlook`, `get_analyst_targets`, `get_recent_news` | No (`get_forward_outlook`'s earnings-call guidance needs the `[ai]` extra) |
 | NSE announcements, bulk deals, credit ratings, commodities | No |
 | Document analysis, notebook, portfolio | No |
 
-**To enable screening:**
+**To enable screening (easiest):** just ask for a screen. When a screen needs a login, the assistant calls `screener_login` and a sign-in form pops up in the chat — enter your Screener.in email and password (or cancel if you're already signed in). The form values go straight to the server, never into the chat or the tool result, and are not stored. Only the session cookie is kept locally at `~/.screener-mcp/session.json` (permissions `0600`), so later screens work without signing in again.
 
-**1.** Register free at [screener.in/register](https://www.screener.in/register/)
+If you don't have an account, register free at [screener.in/register](https://www.screener.in/register/). If you signed up with Google or Apple, set a password through Screener's "Forgot password" flow first, or use the environment-variable option below.
 
-**2. Claude Code / manual runs** — add to `~/.zshrc` or `~/.bashrc`, then reload (`source ~/.zshrc`) and restart Claude Code:
+**Alternative — environment variables** (works headless, in Docker/CI, and on clients that can't show forms):
+
+**1.** Add to `~/.zshrc` or `~/.bashrc` (Claude Code / manual runs), then reload (`source ~/.zshrc`) and restart Claude Code:
 
 ```bash
 export SCREENER_USERNAME="your@email.com"
 export SCREENER_PASSWORD="yourpassword"
 ```
 
-**3. Claude Desktop** — it does not read your shell profile, so the same two values must go in the `"env"` block of `claude_desktop_config.json` (see [Claude Desktop setup](#claude-desktop)):
+**2.** Claude Desktop does not read your shell profile, so put the same two values in the `"env"` block of `claude_desktop_config.json` (see [Claude Desktop setup](#claude-desktop)):
 
 ```json
 "env": {
@@ -286,7 +289,7 @@ Never commit real credentials — the values above are placeholders.
 
 ---
 
-## Tools — 30 total
+## Tools — 36 total
 
 Grouped by category. See [Example workflows](#example-workflows) for the ones you'll reach for most.
 
@@ -308,11 +311,23 @@ Grouped by category. See [Example workflows](#example-workflows) for the ones yo
 
 | Tool | What it does | Login needed |
 |------|-------------|:---:|
+| `screener_login` | Sign in to Screener.in with your free account via an in-chat form; saves the session cookie (never the password) locally so later screens just work | — (it signs you in) |
 | `screen_stocks` | Screener.in query plus technical clauses (52W distance, RSI, DMA, volume spike) | Fundamental clauses only |
 | `get_52_week_low_candidates` | Quality filters + proximity to 52-week low, with overview fields per match | No |
 | `get_relative_valuation` | P/E and ROCE vs the industry median for up to 20 stocks at once | No |
 | `compare_to_sector` | Stock's return vs its sector index and Nifty 50, with a market-vs-company verdict | No |
 | `screen_by_theme` | Pre-built thematic screens — every theme's criteria are in the tool description | Query themes only |
+
+### Saved Screens
+
+| Tool | What it does | Login needed |
+|------|-------------|:---:|
+| `list_saved_screens` | List your own Screener.in screens (the "Your screens" list), with id, name, description, slug and URL | Yes |
+| `get_saved_screen` | Read one saved screen by id, URL or name: exact query, description, author, result count | Yes |
+| `save_screen` | Create a new saved screen on Screener.in (appears in its GUI); private by default | Yes |
+| `update_saved_screen` | Update an existing saved screen's query, name, description or public/private setting | Yes |
+
+> Saved screens are your own Screener.in screens. Creating and updating them posts to Screener.in with your session, so they are immediately visible in Screener.in's GUI.
 
 ### Document Analysis
 
@@ -330,6 +345,7 @@ Grouped by category. See [Example workflows](#example-workflows) for the ones yo
 |------|-------------|:---:|
 | `get_company_announcements` | NSE corporate announcements with category filter — incl. `credit_rating` (CRISIL/ICRA/CARE/India Ratings), `esg_rating` and `corporate_actions` (dividends, bonuses, splits, buybacks with ex-dates) | No |
 | `get_bulk_deals` | NSE bulk deals by company (`symbol`), by investor (`name`), or both | No |
+| `get_investor_holdings` | Screener.in investor page by `/people/<id>/<slug>/` URL or numeric id: bulk/block deals, mid-quarter filings, quarterly/yearly shareholding history (`investor` name search is Screener Premium-only) | Yes |
 | `get_insider_trading` | SEBI PIT promoter/KMP/designated-person trade disclosures, no size threshold (both NSE PIT feeds merged) | No |
 
 ### Market & Research
@@ -509,8 +525,8 @@ Env vars:
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `SCREENER_USERNAME` | Screener.in login email (needed for screening tools) | — |
-| `SCREENER_PASSWORD` | Screener.in password | — |
+| `SCREENER_USERNAME` | Screener.in login email — optional alternative to `screener_login` (needed for screening tools on headless setups) | — |
+| `SCREENER_PASSWORD` | Screener.in password (optional alternative to `screener_login`) | — |
 | `MCP_TRANSPORT` | `stdio` or `streamable-http` | `stdio` |
 | `PORT` / `MCP_PORT` | Port to listen on (HTTP transport only) | `8000` |
 | `MCP_HOST` | Bind address (HTTP transport only) | `127.0.0.1` (the Docker image sets `0.0.0.0`) |
@@ -577,7 +593,7 @@ screener-mcp/
 ├── scripts/canary.py               # Daily live check against Screener.in (see .github/workflows/canary.yml)
 ├── tests/                          # Offline tests (no network) + a real-page fixture
 └── src/screener_mcp/
-    ├── server.py                   # MCPServer (MCP SDK v2) — all 30 tool definitions
+    ├── server.py                   # MCPServer (MCP SDK v2) — all 36 tool definitions
     ├── client.py                   # Screener.in HTTP client + auth
     ├── core/
     │   ├── envelope.py             # Standard response envelope for every tool
@@ -600,8 +616,11 @@ screener-mcp/
     │   ├── stock_comparison.html   # compare_companies dashboard (MCP App)
     │   └── ext-apps-app-with-deps.js  # vendored MCP Apps runtime (MIT)
     └── tools/
+        ├── auth_tools.py           # In-chat Screener.in sign-in (session cookie saved locally)
         ├── company_tools.py        # Company data tools
         ├── screening_tools.py      # Stock screening + themes
+        ├── saved_screen_tools.py   # Saved screens: list, read, save, update
+        ├── investor_tools.py       # Screener.in investor pages (holdings & deals)
         ├── technical_tools.py      # Technical screens, 52W-low candidates, sector-relative
         ├── analysis_tools.py       # Full analysis, rule-based red flags
         ├── documents.py            # Annual reports + earnings calls (RAG)

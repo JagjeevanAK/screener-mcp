@@ -1,8 +1,13 @@
 """
 Screener.in MCP Server — Indian Stock Research Assistant
 
-Tools exposed to Claude (30 total):
+Tools exposed to Claude (36 total):
   search_company              — find a company by name or symbol
+  screener_login              — sign in to Screener.in via an in-chat form (session cookie saved locally)
+  list_saved_screens          — list your Screener.in saved screens
+  get_saved_screen            — read a saved screen's query, description and result count
+  save_screen                 — save a new screen query to Screener.in (appears in its GUI)
+  update_saved_screen         — update an existing saved screen (query/name/description/privacy)
   get_company_overview        — key ratios, about, price data
   get_financials              — P&L / Balance Sheet / Cash Flow / Ratios history (incl. P/E, P/B, ROE, D/E)
   get_quarterly_results       — quarterly results (8 by default, up to all the page shows)
@@ -25,6 +30,7 @@ Tools exposed to Claude (30 total):
   search_market_commentary    — BM25 full-text search for a question across multiple companies' indexed documents
   get_company_announcements   — NSE corporate announcements, incl. credit and ESG rating actions and corporate actions
   get_bulk_deals              — NSE bulk deals by company, by investor name, or both
+  get_investor_holdings       — Screener.in investor page: shareholdings, bulk/block deals (URL or ID)
   get_insider_trading         — SEBI PIT promoter/KMP/designated-person trade disclosures
   get_commodity_prices        — international benchmark price + exposed Indian companies
   notebook_ai                 — save and summarize investment research notes
@@ -39,10 +45,12 @@ Resources:
   ui://screener/stock-comparison.html — interactive dashboard (MCP App) for compare_companies
 
 Setup:
-  Set environment variables:
+  For screening, call screener_login() to sign in with your free Screener.in
+  account via an in-chat form (only the session cookie is saved locally).
+  Headless/CI alternative — set environment variables:
     SCREENER_USERNAME=your@email.com
     SCREENER_PASSWORD=yourpassword
-  Without credentials, public data only (some metrics may be hidden).
+  Without login, public data only (some metrics may be hidden).
 
   For document analysis (ask_company_research, search_market_commentary):
     pip install pdfplumber
@@ -57,14 +65,29 @@ import asyncio
 import httpx
 import os
 import re
-from typing import Any
+from typing import Annotated, Any
 from pathlib import Path
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
+from mcp.server.elicitation import ElicitationResult
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.resolve import Resolve
 from mcp.types import Icon, InputRequiredResult, ToolAnnotations
 from .core.envelope import ToolError, error_envelope, to_envelope
 from .core.nse_client import NSEError
+from .tools.auth_tools import (
+    LoginState,
+    ScreenerCredentials,
+    resolve_login_credentials as _resolve_login_credentials,
+    sign_in as _sign_in,
+)
+from .tools.saved_screen_tools import (
+    list_saved_screens as _list_saved_screens,
+    get_saved_screen as _get_saved_screen,
+    save_screen as _save_screen,
+    update_saved_screen as _update_saved_screen,
+)
+from .tools.investor_tools import get_investor_holdings as _get_investor_holdings
 from .tools.company_tools import (
     search_company as _search_company,
     get_company_overview as _get_overview,
@@ -171,8 +194,11 @@ def _safe(result, ctx: "Context | None" = None):
             )
         except PermissionError as e:
             return error_envelope(
-                f"Login required. {e} Set SCREENER_USERNAME and SCREENER_PASSWORD env vars, then restart the server.",
+                f"Login required. {e} Call screener_login to sign in with your free Screener.in "
+                "account in the chat, or set SCREENER_USERNAME and SCREENER_PASSWORD env vars and "
+                "restart the server.",
                 "login_required",
+                next_tool="screener_login",
             )
         except httpx.TimeoutException:
             return error_envelope("Request timed out — Screener.in is taking too long to respond. Try again in a moment.", "timeout")
@@ -282,6 +308,155 @@ async def search_company(query: str) -> dict[str, Any]:
       search_company("ITC")
     """
     return await _safe(_search_company)(query)
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Sign In To Screener",
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=True,
+))
+async def screener_login(
+    outcome: Annotated[
+        ElicitationResult[ScreenerCredentials | LoginState],
+        Resolve(_resolve_login_credentials),
+    ],
+) -> dict[str, Any]:
+    """
+    Sign in to Screener.in to enable stock screening (free account).
+
+    Call this when screen_stocks, screen_by_theme or another tool returns
+    error.type "login_required". A sign-in form appears in the chat for the
+    user's Screener.in email and password. The MCP client sends the values
+    straight to this server — they are never tool arguments, never returned
+    in the result and never stored. Only the resulting session cookie is
+    saved locally (~/.screener-mcp/session.json, permissions 0600), so later
+    screens work without signing in again.
+
+    Never ask the user to type their password in chat yourself — use this
+    tool's form instead.
+
+    Returns logged_in: true without a form if already signed in. If the
+    client cannot show forms, returns login_unsupported with environment
+    variable instructions. Users who registered with Google or Apple should
+    set a password via Screener's "Forgot password" flow first (or use
+    SCREENER_USERNAME / SCREENER_PASSWORD).
+
+    Examples:
+      screener_login()
+    """
+    return await _safe(_sign_in)(outcome)
+
+
+@mcp.tool(annotations=_read_only("List Saved Screens"))
+async def list_saved_screens() -> dict[str, Any]:
+    """
+    List your own saved Screener.in screens (the "Your screens" list in the
+    Screener.in GUI), with each screen's id, name, description, slug and URL.
+
+    Requires a signed-in Screener.in account (call screener_login if you get
+    error.type "login_required"). Use the returned id, URL or name with
+    get_saved_screen to read its query, or update_saved_screen to edit it.
+
+    Examples:
+      list_saved_screens()
+    """
+    return await _safe(_list_saved_screens)()
+
+
+@mcp.tool(annotations=_read_only("Get Saved Screen"))
+async def get_saved_screen(screen: str) -> dict[str, Any]:
+    """
+    Read one of your saved Screener.in screens: its name, description, exact
+    Screener query, author, result count and URL.
+
+    screen: a saved screen's numeric id, its Screener.in URL/path
+            (/screens/<id>/<slug>/), or its name (exact or partial match;
+            ambiguous names return candidates so you can pass the id instead)
+
+    Requires a signed-in Screener.in account. To run the query from the result,
+    pass data.query to screen_stocks.
+
+    Examples:
+      get_saved_screen("1407035")
+      get_saved_screen("https://www.screener.in/screens/1407035/fast-mover-canslim-c/")
+      get_saved_screen("Gear companies")
+    """
+    return await _safe(_get_saved_screen)(screen)
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Save Screen",
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+    open_world_hint=True,
+))
+async def save_screen(
+    name: str,
+    query: str,
+    description: str,
+    public: bool = False,
+) -> dict[str, Any]:
+    """
+    Create a new saved screen on Screener.in (it appears under "Your screens"
+    in the Screener.in GUI).
+
+    name: screen title (Screener.in's limit is 50 characters)
+    query: Screener.in query language, e.g.
+           "Market Capitalization > 500 AND Return on equity > 15"
+           (max 1500 characters; same syntax as screen_stocks)
+    description: short description shown under the screen name (required)
+    public: true to list it on Screener.in's public screens; default false
+            (private to your account)
+
+    Requires a signed-in Screener.in account. Returns the new screen id, URL,
+    slug and saved fields. Use update_saved_screen to change an existing one.
+
+    Examples:
+      save_screen("High ROCE small caps",
+                  "Market Capitalization < 5000 AND Return on capital employed > 20 AND Debt to equity < 0.5",
+                  "Small caps with ROCE above 20% and low debt")
+    """
+    return await _safe(_save_screen)(name, query, description, public)
+
+
+@mcp.tool(annotations=ToolAnnotations(
+    title="Update Saved Screen",
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=True,
+))
+async def update_saved_screen(
+    screen: str,
+    query: str | None = None,
+    name: str | None = None,
+    description: str | None = None,
+    public: bool | None = None,
+) -> dict[str, Any]:
+    """
+    Update an existing saved screen on Screener.in (edit the query, rename it,
+    change its description, or change whether it is public). Omitted fields
+    keep their current values.
+
+    screen: the saved screen's numeric id, Screener.in URL/path, or name
+            (use list_saved_screens to find it)
+    query: new Screener.in query (max 1500 characters), or omit to keep current
+    name: new title (max 50 characters), or omit to keep current
+    description: new description, or omit to keep current
+    public: true = list on Screener.in's public screens, false = private;
+            omit to keep the current setting
+
+    Requires a signed-in Screener.in account. Returns the updated screen id,
+    URL, slug and fields.
+
+    Examples:
+      update_saved_screen("1407035", query="Return on capital employed > 20 AND Debt to equity < 0.3")
+      update_saved_screen("High ROCE small caps", name="Quality small caps", public=True)
+    """
+    return await _safe(_update_saved_screen)(screen, query, name, description, public)
 
 
 @mcp.tool(annotations=_read_only("Screen Stocks"))
@@ -931,6 +1106,31 @@ async def get_bulk_deals(symbol: str = "", name: str = "", days: int = 30) -> di
     return await _safe(_get_bulk_deals)(symbol, name, days)
 
 
+@mcp.tool(annotations=_read_only("Get Investor Holdings"))
+async def get_investor_holdings(investor: str) -> dict[str, Any]:
+    """
+    Look up an investor/entity on Screener.in's People pages and return their
+    holdings and deal details:
+      - bulk deals and block deals (company, date, buy/sell, quantity, price)
+      - quarterly and yearly shareholding percentages (>1% stakes) by company
+      - mid-quarter filings
+      - summary counts and latest quarter
+
+    investor: the investor's Screener.in People-page URL, path, or numeric ID —
+              e.g. "https://www.screener.in/people/149987/massachusetts-institute-of-technology/"
+              or "149987". Name-only lookup is not available: Screener.in's
+              "Search shareholders" index (/people/) is a Premium-only feature
+              on free accounts, so open the investor's page in Screener.in and
+              pass its URL/ID. This tool requires a signed-in Screener.in
+              account (screener_login) because People pages are login-gated.
+
+    Examples:
+      get_investor_holdings("https://www.screener.in/people/149987/massachusetts-institute-of-technology/")
+      get_investor_holdings("149987")
+    """
+    return await _safe(_get_investor_holdings)(investor)
+
+
 @mcp.tool(annotations=_read_only("Get Insider Trading"))
 async def get_insider_trading(symbol: str, days: int = 365) -> dict[str, Any]:
     """
@@ -1139,7 +1339,9 @@ Every tool returns {status, partial, warnings, data, ...}. Treat status
 "partial" or "error" as real signals, and never read null as zero.
 
 ### Setup for full data:
-Set in your environment:
+Call screener_login() to sign in with your free Screener.in account — a form
+opens in the chat and the session is saved, so you won't need to sign in on
+every screen. Alternatively set in your environment:
   SCREENER_USERNAME=your@email.com
   SCREENER_PASSWORD=yourpassword
 

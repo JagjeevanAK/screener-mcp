@@ -2,17 +2,23 @@
 HTTP client for Screener.in.
 
 Authentication flow:
-  1. Login with SCREENER_USERNAME + SCREENER_PASSWORD env vars.
-  2. Session cookie is retained for subsequent requests.
-  3. CSRF token extracted from pages and sent with POST/state-changing calls.
-  4. If no credentials provided, operates in public mode (limited data).
+  1. Saved session cookie (~/.screener-mcp/session.json) from a previous
+     sign-in, verified against a login-gated page.
+  2. Otherwise SCREENER_USERNAME + SCREENER_PASSWORD env vars, or credentials
+     collected by the screener_login tool (never stored).
+  3. Session cookie is retained for subsequent requests and saved locally
+     (0600) so later runs stay signed in.
+  4. CSRF token extracted from pages and sent with POST/state-changing calls.
+  5. If no credentials provided, operates in public mode (limited data).
 """
 
+import json
 import os
 import asyncio
 import logging
 import random
 import time
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin
 
@@ -22,6 +28,42 @@ from bs4 import BeautifulSoup
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.screener.in"
+
+# Session cookies only (never the password) live here so sign-in survives
+# server restarts. Tests monkeypatch this path.
+_SESSION_PATH = Path.home() / ".screener-mcp" / "session.json"
+
+
+def _load_session_cookies() -> list[dict]:
+    try:
+        data = json.loads(_SESSION_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    cookies = data.get("cookies") if isinstance(data, dict) else None
+    if not isinstance(cookies, list):
+        return []
+    return [
+        c for c in cookies
+        if isinstance(c, dict) and isinstance(c.get("name"), str)
+        and isinstance(c.get("value"), str) and c["name"]
+    ]
+
+
+def _save_session_cookies(cookies: list[dict]) -> None:
+    _SESSION_PATH.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"cookies": cookies, "saved_at": int(time.time())}
+    _SESSION_PATH.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(_SESSION_PATH, 0o600)
+    except OSError:
+        pass
+
+
+def _clear_saved_session() -> None:
+    try:
+        _SESSION_PATH.unlink()
+    except OSError:
+        pass
 DEFAULT_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
@@ -117,14 +159,89 @@ class ScreenerClient:
         # Fallback: extract from cookie
         return self._client.cookies.get("csrftoken", "")
 
-    async def login(self) -> bool:
-        """Login with env var credentials. Returns True if successful."""
-        username = os.getenv("SCREENER_USERNAME", "")
-        password = os.getenv("SCREENER_PASSWORD", "")
-        if not username or not password:
-            logger.info("No Screener credentials set — running in public mode (limited data)")
+    def _screener_cookies(self) -> list[dict]:
+        """Cookies from the current session that are safe to persist."""
+        out = []
+        for cookie in self._client.cookies.jar:
+            if "screener.in" in (cookie.domain or ""):
+                out.append({
+                    "name": cookie.name,
+                    "value": cookie.value,
+                    "domain": cookie.domain or ".screener.in",
+                    "path": cookie.path or "/",
+                })
+        return out
+
+    async def _save_session(self) -> None:
+        cookies = self._screener_cookies()
+        if not cookies:
+            return
+        try:
+            _save_session_cookies(cookies)
+        except OSError as exc:
+            logger.warning("Could not save Screener session: %s", exc)
+
+    async def _try_saved_session(self) -> bool:
+        """Restore a previously saved session cookie and confirm Screener still
+        accepts it. A stale cookie is deleted; network errors leave it alone."""
+        saved = _load_session_cookies()
+        if not saved:
+            return False
+        await self._ensure_client()
+        for c in saved:
+            self._client.cookies.set(
+                c["name"], c["value"],
+                domain=c.get("domain") or ".screener.in",
+                path=c.get("path") or "/",
+            )
+        try:
+            resp = await self._get(f"{BASE_URL}/screen/new/")
+        except Exception as exc:
+            logger.info("Could not verify saved Screener session: %s", type(exc).__name__)
+            self._client.cookies.clear()
+            return False
+        final_url = str(resp.url)
+        if resp.status_code == 200 and "/login/" not in final_url and "/register/" not in final_url:
+            self._logged_in = True
+            logger.info("Restored Screener.in session from saved cookie")
+            return True
+        self._client.cookies.clear()
+        if "/login/" in final_url or "/register/" in final_url or 300 <= resp.status_code < 400:
+            _clear_saved_session()
+            logger.info("Saved Screener.in session expired — removed it")
+        return False
+
+    async def _post_login(self, username: str, password: str) -> bool:
+        """POST credentials to Screener and persist the resulting session cookie.
+        Credentials are used for this request only — never logged or saved."""
+        try:
+            await self._ensure_client()
+            csrf = await self._get_csrf_token()
+            resp = await self._client.post(
+                f"{BASE_URL}/login/",
+                data={
+                    "username": username,
+                    "password": password,
+                    "csrfmiddlewaretoken": csrf,
+                    "next": "/",
+                },
+                headers={"Referer": f"{BASE_URL}/login/"},
+            )
+            # Successful login redirects to home; still on /login/ means failure
+            if "/login/" not in str(resp.url):
+                self._logged_in = True
+                await self._save_session()
+                logger.info("Logged in to Screener.in successfully")
+                return True
+            logger.warning("Screener login failed — check credentials")
+            return False
+        except Exception as exc:
+            logger.error("Login error: %s", type(exc).__name__)
             return False
 
+    async def login(self) -> bool:
+        """Login using a saved session cookie, then env var credentials.
+        Returns True if signed in."""
         async with self._lock:
             if self._logged_in:
                 return True
@@ -135,28 +252,31 @@ class ScreenerClient:
                     and now - self._last_login_attempt < _LOGIN_RETRY_SECONDS):
                 return False
             self._last_login_attempt = now
-            try:
-                csrf = await self._get_csrf_token()
-                resp = await self._client.post(
-                    f"{BASE_URL}/login/",
-                    data={
-                        "username": username,
-                        "password": password,
-                        "csrfmiddlewaretoken": csrf,
-                        "next": "/",
-                    },
-                    headers={"Referer": f"{BASE_URL}/login/"},
-                )
-                # Successful login redirects to home; still on /login/ means failure
-                if "/login/" not in str(resp.url):
-                    self._logged_in = True
-                    logger.info("Logged in to Screener.in successfully")
-                    return True
-                logger.warning("Screener login failed — check credentials")
+            if await self._try_saved_session():
+                return True
+
+            username = os.getenv("SCREENER_USERNAME", "")
+            password = os.getenv("SCREENER_PASSWORD", "")
+            if not username or not password:
+                logger.info("No Screener credentials set — running in public mode (limited data)")
                 return False
-            except Exception as exc:
-                logger.error("Login error: %s", exc)
-                return False
+            return await self._post_login(username, password)
+
+    async def login_with_credentials(self, username: str, password: str) -> bool:
+        """Sign in with credentials supplied by the user via screener_login.
+
+        Not throttled like the env-var path (the user explicitly asked to sign
+        in), and the credentials are never stored — only the session cookie is.
+        """
+        username = (username or "").strip()
+        password = password or ""
+        if not username or not password:
+            return False
+        async with self._lock:
+            if self._logged_in:
+                return True
+            self._last_login_attempt = time.monotonic()
+            return await self._post_login(username, password)
 
     async def get_html(self, path: str, params: Optional[dict] = None) -> str:
         """Fetch an HTML page from Screener.in."""
@@ -166,10 +286,7 @@ class ScreenerClient:
         # Detect silent redirect to login/register page
         final_url = str(resp.url)
         if "/login/" in final_url or "/register/" in final_url:
-            raise PermissionError(
-                "Screener.in requires login for this feature. "
-                "Set SCREENER_USERNAME and SCREENER_PASSWORD environment variables."
-            )
+            raise PermissionError("Screener.in requires login for this feature.")
         return resp.text
 
     async def post_html(self, path: str, referer: str = "") -> str:
@@ -191,6 +308,41 @@ class ScreenerClient:
             resp = await self._client.post(url, headers=headers)
         resp.raise_for_status()
         return resp.text
+
+    async def post_form(self, path: str, data: dict, params: Optional[dict] = None,
+                        referer: str = "") -> httpx.Response:
+        """POST a regular HTML form (not an AJAX endpoint), e.g. saving a screen.
+
+        Returns the raw response without following redirects so callers can see
+        where Screener sent the browser (usually /screens/<id>/<slug>/). CSRF
+        token comes from the form's hidden input, falling back to the cookie."""
+        await self._ensure_client()
+        url = urljoin(BASE_URL, path)
+        headers = {**DEFAULT_HEADERS, "Origin": BASE_URL}
+        if referer:
+            headers["Referer"] = referer
+        token = data.get("csrfmiddlewaretoken") or self._client.cookies.get("csrftoken", "")
+        if token:
+            headers["X-CSRFToken"] = token
+        for attempt in range(_MAX_RETRIES + 1):
+            async with self._semaphore:
+                await self._wait_turn()
+                try:
+                    resp = await self._client.post(
+                        url, params=params or {}, data=data, headers=headers,
+                        follow_redirects=False,
+                    )
+                except _RETRYABLE_TRANSPORT:
+                    if attempt == _MAX_RETRIES:
+                        raise
+                    self._cool_down(2 ** attempt)
+                    continue
+            if resp.status_code not in (429, 503) or attempt == _MAX_RETRIES:
+                return resp
+            retry_after = resp.headers.get("Retry-After", "")
+            delay = float(retry_after) if retry_after.isdigit() else 2 ** (attempt + 1)
+            self._cool_down(min(delay, 60) + random.uniform(0, 1))
+        return resp
 
     async def get_json(self, path: str, params: Optional[dict] = None) -> dict | list:
         """Fetch a JSON endpoint from Screener.in."""

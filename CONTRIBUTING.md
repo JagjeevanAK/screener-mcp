@@ -67,8 +67,8 @@ screener-mcp/
 │   └── fixtures/                      # Trimmed real Screener pages
 ├── scripts/canary.py                  # Live checks against Screener.in (runs daily in CI)
 └── src/screener_mcp/
-    ├── server.py                      # MCPServer (MCP SDK v2) — all 30 tool definitions (start here)
-    ├── client.py                      # Screener.in HTTP client + auth
+    ├── server.py                      # MCPServer (MCP SDK v2) — all 36 tool definitions (start here)
+    ├── client.py                      # Screener.in HTTP client + auth (saved session cookie, env vars)
     ├── core/
     │   ├── envelope.py                # Standard response envelope (ToolResult, ToolError)
     │   ├── company_page.py            # Symbol resolution + page fetch + standalone fallback
@@ -83,10 +83,13 @@ screener-mcp/
     │   └── cache_cleanup.py           # TTL/size-cap retention for local caches
     ├── parsers/
     │   ├── company.py                 # Parses Screener.in company HTML
-    │   └── screener.py                # Parses stock screener result HTML/JSON
+    │   └── screener.py                # Parses screen, saved-screen and investor page HTML/JSON
     └── tools/
+        ├── auth_tools.py              # In-chat Screener.in sign-in (session cookie saved locally)
         ├── company_tools.py           # Financials, overview, shareholding, peers
         ├── screening_tools.py         # Screen queries + 15 pre-built themes
+        ├── saved_screen_tools.py      # Saved screens: list, read, save, update
+        ├── investor_tools.py          # Screener.in investor pages (holdings & deals)
         ├── technical_tools.py         # Technical screens, 52W-low candidates, sector-relative
         ├── analysis_tools.py          # Full analysis, rule-based red flags
         ├── documents.py               # Annual reports + earnings calls via RAG
@@ -154,7 +157,7 @@ async def get_concall_schedule(symbol: str) -> dict:
 - **Fetch company pages through `fetch_company_page`** so symbol resolution and the consolidated → standalone fallback apply everywhere
 - **If your tool parses a new part of a Screener page, add a check to `scripts/canary.py`** so a future layout change fails loudly instead of returning blanks
 - **Write a clear docstring** — Claude uses it to decide when and how to call your tool; include an example
-- **No login for pure data tools** — if your tool needs auth, add the `_LOGIN_REQUIRED_MSG` pattern (see `screening_tools.py` for reference)
+- **No login for pure data tools** — if your tool needs auth, add the `_LOGIN_REQUIRED_MSG` pattern pointing at `screener_login` (see `screening_tools.py` for reference)
 - **Keep it focused** — one tool, one job; don't add optional complexity upfront
 
 ---

@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<body>
+<main class="container">
+  <form method="POST">
+    <input name="csrfmiddlewaretoken" type="hidden" value="csrf-new-secret">
+    <input type="hidden" name="latest" id="id_latest" value="False">
+    <input type="hidden" name="query" id="id_query" value="Market Capitalization &gt; 100">
+    <input type="hidden" name="sort" id="id_sort" value="">
+    <input type="hidden" name="order" id="id_order" value="">
+    <input type="text" name="name" id="id_name" maxlength="50" required="">
+    <textarea name="description" id="id_description" cols="40" rows="3" required="">
+</textarea>
+    <input type="checkbox" name="public" id="id_public" checked="">
+    <button type="submit">Save Query</button>
+  </form>
+</main>
+</body>
+</html>

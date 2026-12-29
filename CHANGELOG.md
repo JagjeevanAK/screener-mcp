@@ -3,6 +3,25 @@
 ## Unreleased
 
 ### Added
+- **In-chat Screener.in sign-in:** new `screener_login` tool. When a screen
+  returns `login_required`, the agent calls it and the MCP client shows a
+  form for the user's Screener.in email and password. Credentials are
+  consumed by the server only, never sent as tool args, logged, or returned
+  in the tool result; only the session cookie is saved locally
+  (`~/.screener-mcp/session.json`, `0600`) so later runs stay signed in.
+  Clients without form support and headless setups can still use
+  `SCREENER_USERNAME` / `SCREENER_PASSWORD`.
+- **Saved Screener.in screens:** new `list_saved_screens`, `get_saved_screen`,
+  `save_screen` and `update_saved_screen` tools. They read the user's own
+  screens from `/explore/`, open a screen's query/description/result count,
+  and create or edit screens through Screener.in's own save form (so they
+  show up in Screener.in's GUI, including the public/private setting).
+- **Screener.in investor pages:** new `get_investor_holdings` tool. Given a
+  `/people/<id>/<slug>/` URL or numeric investor ID, it returns the investor's
+  bulk deals, block deals, mid-quarter filings and quarterly/yearly
+  shareholding percentages. Screener.in's investor name search (`/people/`)
+  is Premium-only, so name-only lookup is not offered and the paywall is not
+  bypassed.
 - **Plain-text document cache:** after pdfplumber extracts a PDF, a cleaned
   page-marked copy is written to `~/.screener-mcp/text_cache/<SYMBOL>_<doc>.txt`
   so native grep/read tools can verify exact quotes instantly.

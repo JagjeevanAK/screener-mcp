@@ -26,7 +26,7 @@ async def test_server_identity():
 async def test_context_param_is_hidden_from_tool_schemas():
     async with Client(server.mcp) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == 30
+        assert len(tools) == 36
         for t in tools:
             assert "ctx" not in t.input_schema.get("properties", {}), t.name
             assert t.annotations is not None and t.annotations.title, t.name
@@ -37,9 +37,18 @@ async def test_annotations_mark_write_tools():
     async with Client(server.mcp) as client:
         tools = {t.name: t for t in (await client.list_tools()).tools}
         assert tools["search_company"].annotations.read_only_hint is True
+        assert tools["screener_login"].annotations.read_only_hint is False
+        assert tools["screener_login"].annotations.destructive_hint is False
         assert tools["remove_portfolio_stock"].annotations.read_only_hint is False
         assert tools["remove_portfolio_stock"].annotations.destructive_hint is True
         assert tools["add_portfolio_stock"].annotations.destructive_hint is False
+        assert tools["save_screen"].annotations.read_only_hint is False
+        assert tools["save_screen"].annotations.destructive_hint is False
+        assert tools["save_screen"].annotations.idempotent_hint is False
+        assert tools["update_saved_screen"].annotations.read_only_hint is False
+        assert tools["update_saved_screen"].annotations.idempotent_hint is True
+        assert tools["list_saved_screens"].annotations.read_only_hint is True
+        assert tools["get_investor_holdings"].annotations.read_only_hint is True
 
 
 async def test_error_envelope_sets_is_error(monkeypatch):

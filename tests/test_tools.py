@@ -22,6 +22,13 @@ README = REPO_ROOT / "README.md"
 # The full public tool surface. Update this list deliberately when you add a
 # tool — that is the point of the test, not an obstacle to it.
 EXPECTED_TOOLS = {
+    # Account / sign-in
+    "screener_login",
+    # Saved screens
+    "list_saved_screens",
+    "get_saved_screen",
+    "save_screen",
+    "update_saved_screen",
     # Company research
     "search_company",
     "get_company_overview",
@@ -49,6 +56,7 @@ EXPECTED_TOOLS = {
     # Corporate events
     "get_company_announcements",
     "get_bulk_deals",
+    "get_investor_holdings",
     "get_insider_trading",
     # Market & research
     "get_commodity_prices",

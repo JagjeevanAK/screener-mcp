@@ -431,7 +431,8 @@ async def peers_data(page: CompanyPage) -> tuple[dict, list[str], str | None]:
                 code = e.response.status_code
                 upstream_reason = f"Screener.in's peer-comparison endpoint returned HTTP {code}."
                 if code in (401, 403) and not client.logged_in:
-                    upstream_reason += " It needs a logged-in session: set SCREENER_USERNAME and SCREENER_PASSWORD."
+                    upstream_reason += (" It needs a logged-in session: call screener_login "
+                                        "(or set SCREENER_USERNAME and SCREENER_PASSWORD).")
             except Exception as e:
                 upstream_reason = f"Screener's peer endpoint failed ({type(e).__name__})."
     if not peers:

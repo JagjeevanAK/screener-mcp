@@ -40,11 +40,12 @@ def test_http_server_binds_to_loopback_by_default():
     assert server_module.HTTP_HOST == "127.0.0.1"
 
 
-async def test_failed_login_is_retried_but_throttled(monkeypatch):
+async def test_failed_login_is_retried_but_throttled(monkeypatch, tmp_path):
     """A start-up login failure must not leave the server in public mode
     forever, and must not retry on every single call either."""
     monkeypatch.setenv("SCREENER_USERNAME", "u")
     monkeypatch.setenv("SCREENER_PASSWORD", "p")
+    monkeypatch.setattr(client_module, "_SESSION_PATH", tmp_path / "session.json")
     monkeypatch.setattr(client_module, "_client", None)
     monkeypatch.setattr(client_module, "_client_init_lock", asyncio.Lock(), raising=False)
 
